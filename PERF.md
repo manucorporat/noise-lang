@@ -345,6 +345,44 @@ Most programs barely move: once the fold costs ~0.1 ns per sample, generating th
 that. The operators pay where the reduction *is* the program — conditional queries, `rotation(d)`
 (growing with `d`, as the O(d³) orthogonalization takes over), and `corr` of a vector.
 
+### Lenient RNG fills (native only)
+
+The `normal` and `exponential` fills are polynomial chains (`ln`, `sin`/`cos`) — elementwise, so
+nothing to reorder, but full of `a·x + b` steps an FMA would halve and a `/ rate` a reciprocal
+would replace. Native builds now draw them in algebraic ("lenient") arithmetic
+(`rng::FillArith`): `fill_normal` **344 → 459 M draws/s**, `fill_exp` **375 → 573**. `rand::rotation`'s
+Gaussian seed draws the same way.
+
+This is the one change in the pass that moves a draw. The **reference** draw stream stays the
+strict op-for-op sequence the emitters transcribe; a native draw equals it to within a few f32
+ULPs (3% of `normal(0,1)` draws, 5% of `exponential`, ~40% of `normal(2,3)` differ in their last
+bit) — seven orders of magnitude under Monte-Carlo error, and the same kind of gap the GPU
+backend has always had. Three things keep that honest:
+
+- **wasm32 draws the reference.** wasm has no FMA, so strict costs nothing there — and the
+  browser is the only place an emitted kernel and the interpreter hand a run over to each other
+  (`wasm_host`'s fallback). In the browser the two stay bit-identical.
+- **The bit-parity tests still test bits.** They run the interpreter on the reference stream
+  (`rng::with_reference_fills`); a new test bounds lenient-vs-reference lane by lane.
+- **Not everything may be lenient.** The Cody–Waite range reduction `(x − k·hi) − k·lo` is a
+  compensated subtraction; reassociated to `x − k·(hi + lo)` it loses exactly the bits it
+  exists to keep, so it is strict in every arithmetic (`approx::sin_cos_in`). Integer-valued
+  draws (`geometric`) and every lane *operation* (`log(X)`, `sin(X)`) stay strict too.
+
+| program | before | after | |
+|---|---:|---:|---:|
+| `4 * P(X*X + Y*Y < 1)`, 2²⁷ draws | 23.6 | 23.5 | 1.00× |
+| `E(Z \| Z > 1)` normal, 2²⁶ | 24.0 | 18.3 | **1.31×** |
+| `E(X + Y)` two normals, 2²⁶ | 41.5 | 29.6 | **1.40×** |
+| `normal_poly`, 2²⁶ | 29.1 | 22.5 | **1.29×** |
+| `P(X > 1)` exponential, 2²⁷ | 41.3 | 26.3 | **1.57×** |
+| `rotation(8)`, 2²² | 159.2 | 118.3 | **1.35×** |
+| `rotation(20)`, 2²⁰ | 318.7 | 255.4 | **1.25×** |
+| `rotation(64)`, 2¹⁷ | 4987 | 4231 | **1.18×** |
+| `corr` of 64 normals, 10⁵ | 39.4 | 33.4 | **1.18×** |
+| TurboQuant D_mse (b=4), 2²⁰ | 373.4 | 308.1 | **1.21×** |
+| TurboQuant D_prod (b=4), 2²⁰ | 513.3 | 408.5 | **1.26×** |
+
 ---
 
 ## End-to-end: interpreter vs the retired JIT (native, historical)

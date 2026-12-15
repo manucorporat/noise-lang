@@ -1609,12 +1609,16 @@ mod tests {
         let bytes = emit(graph, id);
 
         // Bitwise: the whole first batch against the interpreter oracle (both branches of the
-        // pair-unrolled loop get exercised, not just lane 0's cos arm).
+        // pair-unrolled loop get exercised, not just lane 0's cos arm). The oracle draws the
+        // strict REFERENCE stream here — what the interpreter draws on wasm32, where this
+        // kernel actually runs beside it; a native interpreter's `normal`/`exponential` draws
+        // are within a few ULPs of it instead (`rng::FillArith`).
         let mut ir = InterpBackend
             .compile(graph, id, ENOUGH_DRAWS)
             .runner(std::sync::Arc::from(&[] as &[f64]));
         ir.position(seed, 0);
-        let interp_col: Vec<f32> = ir.next_batch(BATCH).to_vec();
+        let interp_col: Vec<f32> =
+            crate::rng::with_reference_fills(|| ir.next_batch(BATCH).to_vec());
         let wasm_col = first_batch_emitted(&bytes, seed);
         for (lane, (a, b)) in interp_col.iter().zip(wasm_col.iter()).enumerate() {
             assert_eq!(
