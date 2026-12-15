@@ -833,10 +833,12 @@ pub fn run_batch(
                 // partial batch can't change the stream. A zero-norm row (probability 0 for Gaussians)
                 // yields inf/NaN, the same IEEE answer the graph-level `normalize` produced.
                 //
-                // **All f32 (PLAN-WEBGPU G4b).** This mirrors the WGSL rotation kernel *op for op* —
-                // the same 24-bit uniforms, the same Box–Muller pairing (two u48 draws feed both
-                // branches, cos → even entry, sin → odd), the same MGS loop order — so the two
-                // backends draw the same rotation to within f32 transcendental ULPs and FMA. The
+                // **All f32 (PLAN-WEBGPU G4b).** This mirrors the WGSL rotation kernel — the same
+                // 24-bit uniforms, the same Box–Muller pairing (two u48 draws feed both branches,
+                // cos → even entry, sin → odd), the same MGS loop order — so the two backends draw
+                // the same rotation to within f32 rounding: transcendental ULPs, FMA, and (since
+                // the orthonormalization went algebraic, see `gram_schmidt_rows`) the summation
+                // order of its dot products. The Gaussian SEED is still strict op-for-op. The
                 // interpreter used to run this in f64 scratch (orthonormality ~1e-7 vs f32's ~2e-5),
                 // but the lane type is f32 everywhere else and the extra precision changed no result:
                 // turboquant's b=1 distortion is 0.347221 either way. Keeping it f32 makes rotation
@@ -891,7 +893,9 @@ pub fn run_batch(
 /// [`run_batch`]. Written like that the compiler could prove nothing: `regs[dst]` might alias
 /// `regs[a]` (and, as far as LLVM can tell, the `Box` pointers themselves), so it reloaded both
 /// column pointers, re-checked both bounds and re-dispatched on `op` through a jump table **for
-/// every lane** — scalar code, ~0.7 ns per lane per instruction.
+/// every lane** — scalar code, ~0.7 ns per lane per instruction. (IEEE semantics were never what
+/// blocked this loop, which is why Rust's algebraic float ops would not have helped it: an
+/// elementwise op has no order to relax.)
 #[inline(never)]
 fn un_column(op: UnOp, a: &[f32], out: &mut [f32; BATCH]) {
     use crate::approx::{cos_library_f32, cos_poly_f32, sin_library_f32, sin_poly_f32};
@@ -1015,12 +1019,25 @@ fn fill_rotation(key: crate::rng::Key, stream: u32, d: usize, lane0: u32, buf: &
 /// [`Inst::Rotation`]'s per-lane orthonormalization — `O(d³)` multiply-adds, the hot loop of
 /// `rand::rotation`.
 ///
-/// Rows are borrowed as slices (`split_at_mut` + `chunks_exact`) rather than indexed as
-/// `m[r*d + c]`: that tells LLVM the rows don't alias and no index is out of bounds, so the
-/// projection update (`row -= dot * prev`, elementwise) vectorizes and the dot product loses its
-/// per-element bounds checks. The float ops and their order are exactly the indexed loops' — the
-/// rotation is bit-identical to before. (The dot products themselves stay one serial chain of
-/// strict adds; relaxing that is a separate change.)
+/// The float ops are **algebraic** (`algebraic_*`, stable since Rust 1.98). A dot product written
+/// with strict IEEE ops is one serial chain of `d` dependent adds — the compiler may not reorder
+/// it, so it can neither vectorize it nor fuse the multiply into the add. Algebraic ops grant
+/// both: on aarch64 the dot becomes NEON `fmla` over four f32 lanes. Rows are borrowed as slices
+/// (`split_at_mut` + `chunks_exact`) rather than indexed as `m[r*d + c]`, which hands LLVM the
+/// two facts it needs to use that licence — the rows don't alias, and no index is out of bounds.
+/// Each half alone is worth little (measured on an M4 Pro at `d = 20`: algebraic ops on the
+/// indexed loops 1.4×, slices with strict ops 1.1×); together 1.85×, growing with `d` (3.7× at
+/// `d = 64`), because the win is per dot product and those lengthen with `d`.
+///
+/// Why this is the right place for lenient arithmetic: the result is *defined* only up to f32
+/// rounding already (a random orthonormal basis; the GPU kernel computes the same thing with its
+/// own FMA choices, and the conformance tolerance covers both), no other backend lowers it on the
+/// CPU (`kernel::supported` keeps `Rotation` interpreter-only, in the browser too), and the
+/// orthonormality error is unchanged (max `|QQᵀ − I|` ≈ 5e-7 at `d = 20` either way).
+///
+/// `#[inline(never)]`: one machine-code copy, so a lane's rotation is the same bits whichever
+/// batch position or thread computes it (the std docs allow algebraic results to differ between
+/// inlined copies of the same source).
 #[inline(never)]
 fn gram_schmidt_rows(m: &mut [f32], d: usize) {
     debug_assert_eq!(m.len(), d * d);
@@ -1031,19 +1048,21 @@ fn gram_schmidt_rows(m: &mut [f32], d: usize) {
         for prev in done.chunks_exact(d) {
             let mut dot = 0.0f32;
             for (a, b) in row.iter().zip(prev) {
-                dot += *a * *b;
+                dot = dot.algebraic_add(a.algebraic_mul(*b));
             }
             for (a, b) in row.iter_mut().zip(prev) {
-                *a -= dot * *b;
+                *a = a.algebraic_sub(dot.algebraic_mul(*b));
             }
         }
         let mut normsq = 0.0f32;
         for a in row.iter() {
-            normsq += *a * *a;
+            normsq = normsq.algebraic_add(a.algebraic_mul(*a));
         }
-        let inv = 1.0 / normsq.sqrt();
+        // A zero-norm row (probability 0 for Gaussians) still yields inf/NaN: algebraic division
+        // may become a reciprocal multiply, but it does not assume a finite, non-zero divisor.
+        let inv = 1.0f32.algebraic_div(normsq.sqrt());
         for a in row.iter_mut() {
-            *a *= inv;
+            *a = a.algebraic_mul(inv);
         }
     }
 }

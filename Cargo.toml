@@ -8,6 +8,9 @@ exclude = ["packages/legacy", "crates/noise-core/fuzz", "tools/rng-cert", "tools
 
 [workspace.package]
 edition = "2021"
+# The reducers and the rotation kernel use the algebraic float operators (`f32::algebraic_add` &
+# co.), stabilized in Rust 1.98.0 — an older toolchain fails with E0658 (`float_algebraic`).
+rust-version = "1.98"
 version = "0.8.0"
 authors = ["Manu Mtz.-Almeida <manu.valladolid@gmail.com>"]
 license = "MIT"

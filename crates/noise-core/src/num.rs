@@ -12,6 +12,9 @@
 //! - [`trim_float`] — the float-dust-trimming display shared by `value::format_num` and
 //!   `flint::fmt_n` (they differ only in decimal places).
 //! - [`quantile_sorted`] — the type-7 empirical quantile shared by `introspect` and the `Q` builtin.
+//! - [`power_sums`] / [`power_sums_skip_nan`] — `Σx`, `Σx²` over a lane column, the kernels behind
+//!   every moments fold (`reduce`'s reducers, `sampler::grid_moments`). Written with Rust's
+//!   **algebraic** float operators so the compiler picks the accumulator layout.
 
 use crate::ast::BinOp;
 
@@ -79,6 +82,158 @@ pub fn fold_binop_f32(op: BinOp, a: f32, b: f32) -> f32 {
         BinOp::Ne => (a != b) as i32 as f32,
         BinOp::And => ((a != 0.0) && (b != 0.0)) as i32 as f32,
         BinOp::Or => ((a != 0.0) || (b != 0.0)) as i32 as f32,
+    }
+}
+
+/// `(Σx, Σx²)` of a lane column, widened to f64 on the way in (Track B: narrow lanes, wide sums).
+///
+/// This is the naive `sum += x` loop on purpose. The ops are **algebraic** (`algebraic_add` /
+/// `algebraic_mul`, stable since Rust 1.98): they tell LLVM it may treat the floats as real numbers
+/// — reassociate the sum, fuse `x·x + acc` — which is exactly the licence the loop vectorizer needs
+/// to split one serial dependency chain into as many parallel accumulators as the target's vector
+/// units can feed. Strict IEEE `+` forbids that (float addition is not associative), which is why
+/// this used to be eight hand-unrolled accumulator lanes. Measured on an M4 Pro over a 1024-lane
+/// column (`bench_reduce_absorb`): naive strict 2.0 G elem/s, the hand-unrolled lanes 6.5 G, this
+/// loop 11 G — and the compiler, not a `REDUCE_LANES` constant, now picks the lane count.
+///
+/// **What reassociation costs here: nothing we rely on.**
+/// - *Accuracy.* More accumulators means *smaller* partial sums, i.e. the same kind of error
+///   reduction pairwise summation buys; the widening to f64 leaves 29 bits of headroom over the
+///   f32 lanes. `x·x` of a widened f32 is exact in f64 (48 ≤ 53 bits), so fusing it is a no-op
+///   numerically. For 0/1 indicator and small-integer columns (`P(...)`, dice) every partial sum
+///   is an exact integer, so the result is bit-identical under *any* association.
+/// - *NaN/inf.* Algebraic ops set LLVM's `reassoc`/`contract`/`arcp`/`nsz` flags but not
+///   `nnan`/`ninf`, so they do not assume finite inputs: a NaN lane still poisons the sum, in any
+///   order, which is the documented [`crate::reduce::MomentsMode::All`] behaviour (and is tested
+///   below — the docs only promise "some valid floating-point value").
+/// - *Determinism.* The result is no longer specified by the source. Formally the std docs call
+///   algebraic operations *non-deterministic*: two invocations with the same inputs may give
+///   different results within one program run (in practice: each inlined copy of the code is
+///   optimized on its own, and may be vectorized differently). The engine's guarantees are
+///   *within one build* — bit-identical across thread counts, and staged == single run — and both
+///   only need "same column in, same sums out". So the kernel is `#[inline(never)]`: ONE
+///   machine-code copy, hence one association, for every caller. That is an engineering argument
+///   about what the compiler emits, not a language guarantee; the bit-identity tests in `reduce`
+///   are what actually hold it. What is given up outright is bit-equality of the low bits of
+///   `Σx²` *across* targets, compiler versions and debug/release builds — which no test or
+///   contract pinned (reported estimates are rounded to their standard error).
+///
+/// **Where the licence buys nothing: wasm32 without `simd128`.** "The compiler picks the lane
+/// count" assumes there are vector units to fill. On the baseline wasm target there are none,
+/// and LLVM does not interleave a *scalar* reduction on its own — so the naive algebraic loop
+/// compiles to the same single serial chain as the strict one (1.9 G elem/s in V8) and is 0.47×
+/// the hand-unrolled lanes (4.1 G), which spell eight independent scalar chains out. That target
+/// therefore keeps [`power_sums_lanes8`]; with `+simd128` the two are equal (3.4 G) and the
+/// algebraic loop is used.
+#[inline(never)]
+pub fn power_sums(col: &[f32]) -> (f64, f64) {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+    {
+        power_sums_lanes8(col)
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "simd128"))))]
+    {
+        let (mut sum, mut sum_sq) = (0.0f64, 0.0f64);
+        for &x in col {
+            let x = x as f64;
+            sum = sum.algebraic_add(x);
+            sum_sq = sum_sq.algebraic_add(x.algebraic_mul(x));
+        }
+        (sum, sum_sq)
+    }
+}
+
+/// [`power_sums`] with **strict** IEEE ops over eight hand-unrolled accumulator lanes (element
+/// `i` always lands in lane `i % 8`, lanes folded in order) — the pre-Rust-1.98 kernel. Still the
+/// right one where the compiler has no vector units to spend an algebraic licence on (see
+/// [`power_sums`]); elsewhere it is the baseline `bench_reduce_absorb` measures against.
+#[cfg_attr(
+    not(all(target_arch = "wasm32", not(target_feature = "simd128"))),
+    allow(dead_code)
+)]
+#[inline]
+pub fn power_sums_lanes8(col: &[f32]) -> (f64, f64) {
+    const LANES: usize = 8;
+    let (mut lane_sum, mut lane_sq) = ([0.0f64; LANES], [0.0f64; LANES]);
+    let (chunks, remainder) = col.as_chunks::<LANES>();
+    for c in chunks {
+        for k in 0..LANES {
+            let x = c[k] as f64;
+            lane_sum[k] += x;
+            lane_sq[k] += x * x;
+        }
+    }
+    let (mut sum, mut sum_sq) = (0.0f64, 0.0f64);
+    for &x in remainder {
+        let x = x as f64;
+        sum += x;
+        sum_sq += x * x;
+    }
+    for k in 0..LANES {
+        sum += lane_sum[k];
+        sum_sq += lane_sq[k];
+    }
+    (sum, sum_sq)
+}
+
+/// `(count, Σx, Σx²)` over the **non-NaN** lanes of a column — [`power_sums`] for the conditioning
+/// sentinel (`select(C, x, NaN)` roots; see [`crate::reduce::CondMomentsReducer`]).
+///
+/// The NaN test is a *select*, not a branch: a skipped lane contributes `0.0` to both sums and `0`
+/// to the count. That alone removes the mispredictions (a 50/50 condition used to cost ~3 ns/lane
+/// in flushes); making the sums algebraic then lets the now branch-free loop vectorize. The
+/// `is_nan` test itself runs on the strict lane value — it is a comparison, not an algebraic op,
+/// so the compiler cannot assume it away. Same determinism note as [`power_sums`].
+#[inline(never)]
+pub fn power_sums_skip_nan(col: &[f32]) -> (u64, f64, f64) {
+    let (mut count, mut sum, mut sum_sq) = (0u64, 0.0f64, 0.0f64);
+    for &x in col {
+        let keep = !x.is_nan();
+        let v = if keep { x as f64 } else { 0.0 };
+        count += keep as u64;
+        sum = sum.algebraic_add(v);
+        sum_sq = sum_sq.algebraic_add(v.algebraic_mul(v));
+    }
+    (count, sum, sum_sq)
+}
+
+/// `Σ aᵢ·bᵢ` of two lane columns, widened to f64 — the cross-moment behind a correlation matrix
+/// ([`crate::sampler::corr_matrix`]). [`power_sums`]' sibling, and the same argument applies: the
+/// naive loop with algebraic ops, so the compiler may split the one serial chain of adds across
+/// vector accumulators. The product of two widened f32s is exact in f64 (24 + 24 ≤ 53 bits), so
+/// fusing it into the add changes nothing; only the order of the additions is relaxed.
+/// `#[inline(never)]` for the same reason as [`power_sums`] (one copy, one association), and the
+/// same wasm32-without-`simd128` fallback to hand-unrolled strict lanes.
+#[inline(never)]
+pub fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+    {
+        const LANES: usize = 8;
+        let n = a.len().min(b.len());
+        let (ca, ra) = a[..n].as_chunks::<LANES>();
+        let (cb, rb) = b[..n].as_chunks::<LANES>();
+        let mut lanes = [0.0f64; LANES];
+        for (x, y) in ca.iter().zip(cb) {
+            for k in 0..LANES {
+                lanes[k] += x[k] as f64 * y[k] as f64;
+            }
+        }
+        let mut dot = 0.0f64;
+        for (&x, &y) in ra.iter().zip(rb) {
+            dot += x as f64 * y as f64;
+        }
+        for lane in lanes {
+            dot += lane;
+        }
+        dot
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "simd128"))))]
+    {
+        let mut dot = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            dot = dot.algebraic_add((x as f64).algebraic_mul(y as f64));
+        }
+        dot
     }
 }
 
@@ -161,6 +316,135 @@ mod tests {
         assert_eq!(trim_float(0.0, 4), "0");
         assert_eq!(trim_float(-0.0, 12), "0");
         assert_eq!(trim_float(f64::NAN, 4), "NaN");
+    }
+
+    /// Reference: strict, in-order f64 accumulation (what the source of `power_sums` *says*).
+    fn strict_sums(col: &[f32]) -> (f64, f64) {
+        col.iter().fold((0.0, 0.0), |(s, q), &x| {
+            let x = x as f64;
+            (s + x, q + x * x)
+        })
+    }
+
+    /// A deterministic pseudo-random column in `[0, scale)`.
+    fn column(n: usize, scale: f32) -> Vec<f32> {
+        let mut z = 0x1234_5678u64;
+        (0..n)
+            .map(|_| {
+                z = z.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((z >> 40) as f32) * (1.0 / (1u32 << 24) as f32) * scale
+            })
+            .collect()
+    }
+
+    /// Integer-valued columns (indicators, dice) sum **exactly** in f64, so the algebraic kernel
+    /// must agree with strict in-order accumulation bit for bit, whatever association the
+    /// compiler picked — at every length, including the vector-remainder tails.
+    #[test]
+    fn power_sums_are_exact_on_integer_columns() {
+        for n in [0usize, 1, 7, 8, 9, 63, 1000, 1024, 1027] {
+            let col: Vec<f32> = column(n, 6.0).iter().map(|x| x.floor() + 1.0).collect();
+            let (s, q) = power_sums(&col);
+            let (rs, rq) = strict_sums(&col);
+            assert_eq!(s.to_bits(), rs.to_bits(), "sum, n={n}");
+            assert_eq!(q.to_bits(), rq.to_bits(), "sum_sq, n={n}");
+        }
+    }
+
+    /// On a general column the reassociated sums may differ from in-order accumulation, but only
+    /// in the last bits: a relative error bound far below anything a Monte-Carlo estimate reports.
+    /// Holds for both kernels (the algebraic loop and the strict hand-unrolled lanes).
+    #[test]
+    fn power_sums_track_in_order_accumulation() {
+        let col = column(1024, 12.0);
+        let (rs, rq) = strict_sums(&col);
+        for (s, q) in [power_sums(&col), power_sums_lanes8(&col)] {
+            assert!(((s - rs) / rs).abs() < 1e-13, "sum {s} vs {rs}");
+            assert!(((q - rq) / rq).abs() < 1e-13, "sum_sq {q} vs {rq}");
+        }
+    }
+
+    /// The same column always gives the same bits (one machine-code copy, `#[inline(never)]`) —
+    /// the property the thread-count-invariance and staged-fold guarantees rest on.
+    /// `dot_f64` is the in-order dot product up to reassociation (last bits only), exact on
+    /// integer columns, and `dot(a, a)` is the same quantity `power_sums` calls Σx².
+    #[test]
+    fn dot_tracks_the_in_order_dot_product() {
+        let (a, b) = (column(1024, 12.0), column(1000, 3.0));
+        let strict: f64 = a.iter().zip(&b).map(|(&x, &y)| x as f64 * y as f64).sum();
+        let d = dot_f64(&a, &b);
+        assert!(((d - strict) / strict).abs() < 1e-13, "dot {d} vs {strict}");
+        let (_, sq) = power_sums(&a);
+        let aa = dot_f64(&a, &a);
+        assert!(((aa - sq) / sq).abs() < 1e-13, "dot(a,a) {aa} vs Σx² {sq}");
+        let dice: Vec<f32> = (0..1024).map(|i| (i % 6 + 1) as f32).collect();
+        let faces: Vec<f32> = (0..1024).map(|i| (i % 4) as f32).collect();
+        let exact: f64 = dice.iter().zip(&faces).map(|(&x, &y)| (x * y) as f64).sum();
+        assert_eq!(dot_f64(&dice, &faces), exact);
+        assert_eq!(
+            dot_f64(&a, &b).to_bits(),
+            d.to_bits(),
+            "same build, same bits"
+        );
+    }
+
+    #[test]
+    fn power_sums_are_reproducible_within_a_build() {
+        let col = column(1024, 12.0);
+        let a = power_sums(&col);
+        let b = power_sums(std::hint::black_box(&col));
+        assert_eq!(
+            (a.0.to_bits(), a.1.to_bits()),
+            (b.0.to_bits(), b.1.to_bits())
+        );
+    }
+
+    /// Algebraic ops don't assume finite inputs: a NaN or infinite lane still poisons the fold.
+    #[test]
+    fn power_sums_propagate_non_finite_lanes() {
+        for at in [0usize, 5, 500, 1023] {
+            let mut col = column(1024, 12.0);
+            col[at] = f32::NAN;
+            let (s, q) = power_sums(&col);
+            assert!(
+                s.is_nan() && q.is_nan(),
+                "NaN at {at} must poison both sums"
+            );
+            col[at] = f32::INFINITY;
+            let (s, q) = power_sums(&col);
+            assert!(s == f64::INFINITY && q == f64::INFINITY, "inf at {at}");
+        }
+        // +inf and -inf in one column: NaN in any summation order.
+        let mut col = column(64, 1.0);
+        (col[3], col[40]) = (f32::INFINITY, f32::NEG_INFINITY);
+        assert!(power_sums(&col).0.is_nan());
+    }
+
+    /// The NaN-skipping kernel counts and folds exactly the non-NaN lanes.
+    #[test]
+    fn power_sums_skip_nan_counts_only_real_lanes() {
+        for n in [0usize, 1, 9, 1000, 1024] {
+            // Integer-valued, every third lane NaN → exact reference.
+            let col: Vec<f32> = column(n, 6.0)
+                .iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    if i % 3 == 0 {
+                        f32::NAN
+                    } else {
+                        x.floor() + 1.0
+                    }
+                })
+                .collect();
+            let kept: Vec<f32> = col.iter().copied().filter(|x| !x.is_nan()).collect();
+            let (c, s, q) = power_sums_skip_nan(&col);
+            let (rs, rq) = strict_sums(&kept);
+            assert_eq!(c, kept.len() as u64, "count, n={n}");
+            assert_eq!(s.to_bits(), rs.to_bits(), "sum, n={n}");
+            assert_eq!(q.to_bits(), rq.to_bits(), "sum_sq, n={n}");
+        }
+        // All-NaN column (a condition that never held): zero count, zero sums — never NaN.
+        assert_eq!(power_sums_skip_nan(&[f32::NAN; 100]), (0, 0.0, 0.0));
     }
 
     #[test]

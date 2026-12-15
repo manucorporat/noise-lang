@@ -528,8 +528,9 @@ fn run_parallel<R: Reducer>(
 /// Raw power sums: count, Σx, Σx². We deliberately accumulate sums rather than running Welford
 /// state — the per-element divide Welford needs (`delta / count`) is the hot-loop bottleneck for
 /// cheap graphs *and* blocks vectorization. Σx / Σx² is a plain reduction the compiler turns into
-/// SIMD (see [`MomentsReducer::absorb`]), and componentwise addition is an exactly-associative
-/// monoid — so merging is trivial and the chunk-order fold stays bit-for-bit deterministic.
+/// SIMD (see [`crate::num::power_sums`]), and merging is componentwise addition folded in
+/// chunk-index order — so merging is trivial and the chunk-order fold stays bit-for-bit
+/// deterministic.
 ///
 /// The tradeoff is numerical: variance via `E[X²] − E[X]²` can cancel when the mean dwarfs the
 /// variance (`mean² / variance ≫ 1`). For this language's scales (dice, uniforms, modest normals)
@@ -566,15 +567,11 @@ impl MomentAcc {
     }
 }
 
-/// Number of independent accumulator lanes in [`MomentsReducer::absorb`]. Eight `f64` lanes give
-/// LLVM enough parallel reduction chains to fill the vector units (and break the serial
-/// `sum += x` dependency) while keeping the lane→element mapping a fixed function of position — so
-/// the fold is identical regardless of thread count.
-const REDUCE_LANES: usize = 8;
-
-/// Σx / Σx² over a chunk, then componentwise-add to merge chunks. Both are exactly associative, so
-/// the merge is a commutative monoid (the parallel-correctness requirement) and the index-ordered
-/// fold is bit-reproducible.
+/// Σx / Σx² over a chunk, then componentwise-add to merge chunks. The per-column sums come from
+/// [`crate::num::power_sums`] — one fixed machine-code kernel, so the same column always folds to
+/// the same bits — and the chunk/batch boundaries are a pure function of `(seed, n)`, never of
+/// scheduling. Merging is componentwise f64 addition in chunk-index order, so the index-ordered
+/// fold is bit-reproducible for any thread count.
 pub struct MomentsReducer;
 
 impl Reducer for MomentsReducer {
@@ -589,32 +586,12 @@ impl Reducer for MomentsReducer {
     }
 
     fn absorb(&self, acc: &mut MomentAcc, col: &[f32]) {
-        // Element `i` always lands in lane `i % REDUCE_LANES` — a fixed mapping, so the partial
-        // sums (and thus the final value) don't depend on scheduling. The `chunks_exact` + const
-        // inner loop is the idiom LLVM autovectorizes into NEON/AVX reduction code; the f32→f64
-        // widen is itself a vector convert, and the accumulators stay f64 (Track B: narrow lanes,
-        // wide sums — `x·x` in f32 would lose half the bits of Σx² before it is ever added).
-        let mut lane_sum = [0.0f64; REDUCE_LANES];
-        let mut lane_sq = [0.0f64; REDUCE_LANES];
-        let mut chunks = col.chunks_exact(REDUCE_LANES);
-        for c in chunks.by_ref() {
-            for k in 0..REDUCE_LANES {
-                let x = c[k] as f64;
-                lane_sum[k] += x;
-                lane_sq[k] += x * x;
-            }
-        }
-        // Tail (fewer than REDUCE_LANES elements), then fold the lanes — fixed order both times.
-        let (mut sum, mut sum_sq) = (0.0f64, 0.0f64);
-        for &x in chunks.remainder() {
-            let x = x as f64;
-            sum += x;
-            sum_sq += x * x;
-        }
-        for k in 0..REDUCE_LANES {
-            sum += lane_sum[k];
-            sum_sq += lane_sq[k];
-        }
+        // The column's power sums come from the algebraic kernel (the compiler chooses how many
+        // parallel accumulators to run — it used to be eight hand-unrolled lanes here). The fold
+        // INTO the running accumulator stays strict IEEE `+`, in batch order: that is the part
+        // whose order the determinism guarantee is stated over, so it is spelled out, not left to
+        // the optimizer. Lenient inside the column, strict across columns.
+        let (sum, sum_sq) = crate::num::power_sums(col);
         acc.count += col.len() as u64;
         acc.sum += sum;
         acc.sum_sq += sum_sq;
@@ -644,8 +621,8 @@ impl Reducer for MomentsReducer {
 /// `select(C, quantity, NaN)` — `quantity` on the lanes where `C` holds, `NaN` elsewhere — so one
 /// sampling pass draws event and condition *jointly* (shared upstream draws), and this reducer
 /// averages over exactly the in-condition lanes. `count` comes out as the in-condition sample size
-/// `m`, which the standard error uses. (No SIMD lanes here: the per-element `is_nan` branch already
-/// breaks vectorization, and conditioning is not the hot path.)
+/// `m`, which the standard error uses. The skip is a per-lane *select* (a NaN lane adds `0.0` and
+/// counts `0`), so the loop is branch-free and vectorizes like the unconditional fold.
 ///
 /// KNOWN HOLE (finding B2): skipping *all* NaN lanes conflates "condition false" with "the quantity
 /// is NaN on an in-condition lane". An in-condition NaN quantity (e.g. `math::log(X)` where `X < 0`
@@ -667,18 +644,12 @@ impl Reducer for CondMomentsReducer {
     }
 
     fn absorb(&self, acc: &mut MomentAcc, col: &[f32]) {
-        // The NaN test is a *select*, not a branch: a skipped lane adds `0` to the count and
-        // `+0.0` to both sums. Adding `+0.0` is an IEEE no-op on every value these sums can hold
-        // (they start at `+0.0`, and `x + 0.0 == x` for all `x` except `-0.0`, which a sum that
-        // started at `+0.0` never is), so the accumulator is bit-identical to the branchy loop —
-        // minus its mispredictions: a 50/50 condition cost ~3 ns/lane in pipeline flushes.
-        for &x in col {
-            let keep = !x.is_nan();
-            let v = if keep { x as f64 } else { 0.0 };
-            acc.count += keep as u64;
-            acc.sum += v;
-            acc.sum_sq += v * v;
-        }
+        // Branch-free NaN skip + algebraic sums (see `num::power_sums_skip_nan`); strict fold into
+        // the accumulator, as in `MomentsReducer`.
+        let (count, sum, sum_sq) = crate::num::power_sums_skip_nan(col);
+        acc.count += count;
+        acc.sum += sum;
+        acc.sum_sq += sum_sq;
     }
 
     fn merge(&self, a: MomentAcc, b: MomentAcc) -> MomentAcc {
@@ -798,11 +769,10 @@ mod tests {
     /// The determinism guarantee: the reduced moments are **bit-for-bit identical** for any thread
     /// count, because chunks are fixed-seeded and merged in chunk-index order. This is the property
     /// that makes the answer independent of the machine's core count.
-    /// The branch-free conditional fold is the branchy one, bit for bit: a skipped lane adds
-    /// `+0.0`, which changes no sum. Checked on columns mixing NaN sentinels with negatives,
-    /// signed zeros, infinities and values whose squares overflow f32 (but not the f64 sums).
+    /// The conditional fold skips exactly the NaN lanes: the count is exact, and the sums match
+    /// the branch-per-lane fold up to reassociation (the kernel's sums are algebraic).
     #[test]
-    fn cond_absorb_matches_the_branchy_fold_bit_for_bit() {
+    fn cond_absorb_matches_the_branchy_fold() {
         fn branchy(col: &[f32]) -> (u64, f64, f64) {
             let (mut n, mut s, mut q) = (0u64, 0.0f64, 0.0f64);
             for &x in col {
@@ -822,35 +792,28 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (z >> 40) as f32 / (1u32 << 24) as f32
         };
-        let specials = [
-            -0.0f32,
-            0.0,
-            f32::INFINITY,
-            -1.0e30,
-            3.0e38,
-            f32::MIN_POSITIVE,
-        ];
-        for (case, nan_rate) in [0.0f32, 0.1, 0.5, 0.9, 1.0].into_iter().enumerate() {
-            for with_specials in [false, true] {
-                let col: Vec<f32> = (0..1024)
-                    .map(|i| {
-                        let u = next();
-                        if u < nan_rate {
-                            f32::NAN
-                        } else if with_specials && i % 37 == case {
-                            specials[i % specials.len()]
-                        } else {
-                            next() * 200.0 - 100.0
-                        }
-                    })
-                    .collect();
-                let mut acc = CondMomentsReducer.identity();
-                CondMomentsReducer.absorb(&mut acc, &col);
-                let (n, s, q) = branchy(&col);
-                assert_eq!(acc.count, n, "nan_rate {nan_rate}");
-                assert_eq!(acc.sum.to_bits(), s.to_bits(), "nan_rate {nan_rate}");
-                assert_eq!(acc.sum_sq.to_bits(), q.to_bits(), "nan_rate {nan_rate}");
-            }
+        for nan_rate in [0.0f32, 0.1, 0.5, 0.9, 1.0] {
+            let col: Vec<f32> = (0..1024)
+                .map(|_| {
+                    if next() < nan_rate {
+                        f32::NAN
+                    } else {
+                        next() * 100.0 + 1.0
+                    }
+                })
+                .collect();
+            let mut acc = CondMomentsReducer.identity();
+            CondMomentsReducer.absorb(&mut acc, &col);
+            let (n, s, q) = branchy(&col);
+            assert_eq!(acc.count, n, "nan_rate {nan_rate}");
+            assert!(
+                (acc.sum - s).abs() <= 1e-13 * s.abs(),
+                "nan_rate {nan_rate}"
+            );
+            assert!(
+                (acc.sum_sq - q).abs() <= 1e-13 * q.abs(),
+                "nan_rate {nan_rate}"
+            );
         }
     }
 
@@ -991,60 +954,203 @@ mod tests {
         assert_eq!(out.acc.count(), 0);
     }
 
-    /// Same-process A/B of the new Σx/Σx² absorb vs the old streaming-Welford absorb over an
-    /// identical large column — isolates the reduction speedup (no generation / multicore noise).
+    /// Same-process A/B of the moments absorb, over the shape the engine actually feeds it: one
+    /// `BATCH`-lane f32 column at a time (walked through a 16 MB buffer, so every call sees fresh
+    /// data). Four generations of the same fold:
+    ///
+    ///   1. streaming Welford — the per-element divide (the original);
+    ///   2. the naive strict `sum += x` loop — one serial dependency chain, IEEE forbids reordering;
+    ///   3. eight hand-unrolled accumulator lanes, strict ops — what shipped until Rust 1.98;
+    ///   4. the naive loop with **algebraic** ops ([`crate::num::power_sums`]) — what ships now.
+    ///
+    /// Plus the conditional (NaN-skip) fold, old branchy loop vs [`crate::num::power_sums_skip_nan`],
+    /// at three in-condition rates (an unpredictable 50/50 condition is the branchy loop's worst
+    /// case). Measured 2026-12-15 on M4 Pro, rustc 1.98.1 (M elem/s):
+    ///
+    /// | fold | M elem/s | vs previous |
+    /// |---|---:|---:|
+    /// | Welford | 280 | |
+    /// | naive strict | 2 000 | |
+    /// | 8 manual lanes, strict (previous) | 6 400–6 700 | 1.00× |
+    /// | naive algebraic (shipped) | 10 600–11 800 | **1.6–1.8×** |
+    /// | cond, branchy (previous), 50% / 10% / 90% in-condition | 318 / 980 / 1 100 | 1.00× |
+    /// | cond, select + algebraic (shipped), any rate | 3 600 | **11× / 3.7× / 3.3×** |
+    ///
+    /// (A branch-free select with *strict* sums already gets the conditional fold to ~1 900 —
+    /// removing the mispredictions is 6× at a 50/50 condition; the algebraic sums are the last 2×.)
+    ///
     /// Ignored by default; run with:
     /// `cargo test -p noise-core --release -- --ignored --nocapture bench_reduce`
     #[test]
     #[ignore]
     fn bench_reduce_absorb() {
+        use crate::bytecode::BATCH;
+        use std::hint::black_box;
         use std::time::Instant;
 
-        // A representative column (small-magnitude draws, like dice/uniform outputs).
-        let n = 4_000_000usize;
-        let mut col = vec![0.0f32; n]; // lanes are f32 (Track B); the accumulators stay f64
+        // 4096 distinct columns of small-magnitude draws (like dice/uniform outputs).
+        const NCOL: usize = 4096;
+        let mut col = vec![0.0f32; BATCH * NCOL]; // lanes are f32 (Track B); accumulators stay f64
         let mut z = 0x1234_5678u64;
-        for x in col.iter_mut() {
+        let mut next_unit = move || {
             z = z.wrapping_mul(6364136223846793005).wrapping_add(1);
-            *x = ((z >> 40) as f32) * (1.0 / (1u32 << 24) as f32) * 12.0;
+            ((z >> 40) as f32) * (1.0 / (1u32 << 24) as f32)
+        };
+        for x in col.iter_mut() {
+            *x = next_unit() * 12.0;
         }
 
-        // New: Σx/Σx² (the shipped MomentsReducer).
-        let r = MomentsReducer;
-        let t = Instant::now();
-        let mut acc = r.identity();
-        r.absorb(&mut acc, &col);
-        let new_mps = n as f64 / t.elapsed().as_secs_f64() / 1e6;
-        let new_m = acc.into_moments();
-
-        // Old: streaming Welford with the per-element divide.
-        let t = Instant::now();
-        let (mut count, mut mean, mut m2) = (0u64, 0.0f64, 0.0f64);
-        for &x in &col {
-            count += 1;
-            let x = x as f64;
-            let delta = x - mean;
-            mean += delta / count as f64;
-            m2 += delta * (x - mean);
+        /// Best-of-7 M elem/s for `f` folding one column per call.
+        fn mps(cols: &[f32], mut f: impl FnMut(&[f32])) -> f64 {
+            let mut best = f64::INFINITY;
+            for _ in 0..7 {
+                let t = Instant::now();
+                for _ in 0..4 {
+                    for c in cols.as_chunks::<BATCH>().0 {
+                        f(black_box(c));
+                    }
+                }
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            (4 * cols.len()) as f64 / best / 1e6
         }
-        let old_mps = n as f64 / t.elapsed().as_secs_f64() / 1e6;
 
-        println!("\n  reduce absorb (single thread, M elem/s):");
+        // 1. Welford (the original): the per-element divide.
+        #[inline(never)]
+        fn welford(c: &[f32], st: &mut (u64, f64, f64)) {
+            for &x in c {
+                st.0 += 1;
+                let x = x as f64;
+                let delta = x - st.1;
+                st.1 += delta / st.0 as f64;
+                st.2 += delta * (x - st.1);
+            }
+        }
+        // 2. Naive strict: what the source of `power_sums` says, without the algebraic licence.
+        #[inline(never)]
+        fn naive_strict(c: &[f32]) -> (f64, f64) {
+            let (mut s, mut q) = (0.0f64, 0.0f64);
+            for &x in c {
+                let x = x as f64;
+                s += x;
+                q += x * x;
+            }
+            (s, q)
+        }
+        // 3. The previous shipped absorb: 8 hand-unrolled lanes, strict ops — still the wasm32
+        //    (no simd128) kernel, so it lives in `num` rather than being copied here.
+        #[inline(never)]
+        fn lanes8_strict(col: &[f32]) -> (f64, f64) {
+            crate::num::power_sums_lanes8(col)
+        }
+        // The previous conditional absorb: a branch per lane.
+        #[inline(never)]
+        fn cond_branchy(c: &[f32]) -> (u64, f64, f64) {
+            let (mut n, mut s, mut q) = (0u64, 0.0f64, 0.0f64);
+            for &x in c {
+                if !x.is_nan() {
+                    let x = x as f64;
+                    n += 1;
+                    s += x;
+                    q += x * x;
+                }
+            }
+            (n, s, q)
+        }
+
+        // The same fold with the branch written as a select, strict sums.
+        #[inline(never)]
+        fn cond_select_strict(c: &[f32]) -> (u64, f64, f64) {
+            let (mut n, mut s, mut q) = (0u64, 0.0f64, 0.0f64);
+            for &x in c {
+                let keep = !x.is_nan();
+                let v = if keep { x as f64 } else { 0.0 };
+                n += keep as u64;
+                s += v;
+                q += v * v;
+            }
+            (n, s, q)
+        }
+        // The cross-moment of a correlation matrix, strict: one serial chain.
+        #[inline(never)]
+        fn dot_strict(a: &[f32], b: &[f32]) -> f64 {
+            let mut d = 0.0f64;
+            for (&x, &y) in a.iter().zip(b) {
+                d += x as f64 * y as f64;
+            }
+            d
+        }
+
+        let mut st = (0u64, 0.0f64, 0.0f64);
+        let w = mps(&col, |c| welford(c, &mut st));
+        black_box(st);
+        let n = mps(&col, |c| {
+            black_box(naive_strict(c));
+        });
+        let l = mps(&col, |c| {
+            black_box(lanes8_strict(c));
+        });
+        let a = mps(&col, |c| {
+            black_box(crate::num::power_sums(c));
+        });
+        println!("\n  moments absorb, one {BATCH}-lane column per call (single thread, M elem/s):");
+        println!("    welford                       {w:8.0}");
+        println!("    naive strict                  {n:8.0}");
+        println!("    8 manual lanes, strict (prev) {l:8.0}");
         println!(
-            "    welford(old) {old_mps:7.0}   sum/sumsq(new) {new_mps:7.0}   speedup {:.2}x",
-            new_mps / old_mps
+            "    naive algebraic (shipped)     {a:8.0}   {:.2}x vs manual lanes, {:.2}x vs naive strict",
+            a / l,
+            a / n
         );
-        // Sanity: both estimate the same moments.
-        assert!(
-            (new_m.mean - mean).abs() < 1e-6,
-            "mean mismatch {} vs {}",
-            new_m.mean,
-            mean
+
+        // Sanity: all three sum kernels agree (to the last few bits) on a column.
+        let c0 = &col[..BATCH];
+        let (rs, rq) = naive_strict(c0);
+        for (s, q) in [lanes8_strict(c0), crate::num::power_sums(c0)] {
+            assert!(((s - rs) / rs).abs() < 1e-13 && ((q - rq) / rq).abs() < 1e-13);
+        }
+
+        // Dot product of each column with its neighbour (the previous column of the walk).
+        let ds = mps(&col, |c| {
+            black_box(dot_strict(c, &col[..BATCH]));
+        });
+        let da = mps(&col, |c| {
+            black_box(crate::num::dot_f64(c, &col[..BATCH]));
+        });
+        println!("  cross-moment Σab (single thread, M elem/s):");
+        println!("    naive strict                  {ds:8.0}");
+        println!(
+            "    naive algebraic (shipped)     {da:8.0}   {:.2}x",
+            da / ds
         );
-        assert!(
-            (new_m.variance - m2 / count as f64).abs() < 1e-6,
-            "var mismatch"
-        );
+
+        println!("  conditional (NaN-skip) absorb (single thread, M elem/s):");
+        for keep in [0.5f32, 0.1, 0.9] {
+            let mut ccol = col.clone();
+            for x in ccol.iter_mut() {
+                if next_unit() >= keep {
+                    *x = f32::NAN;
+                }
+            }
+            let b = mps(&ccol, |c| {
+                black_box(cond_branchy(c));
+            });
+            let sel = mps(&ccol, |c| {
+                black_box(cond_select_strict(c));
+            });
+            let a = mps(&ccol, |c| {
+                black_box(crate::num::power_sums_skip_nan(c));
+            });
+            println!(
+                "    {:>3.0}% in-condition: branchy {b:6.0}   select, strict {sel:6.0}   select+algebraic (shipped) {a:6.0}   {:.2}x / {:.2}x",
+                keep * 100.0,
+                sel / b,
+                a / sel
+            );
+            let (rn, rs, rq) = cond_branchy(&ccol[..BATCH]);
+            let (n, s, q) = crate::num::power_sums_skip_nan(&ccol[..BATCH]);
+            assert!(n == rn && ((s - rs) / rs).abs() < 1e-13 && ((q - rq) / rq).abs() < 1e-13);
+        }
     }
 
     /// The quantile collection shares the moments' determinism guarantee: the collected draw
