@@ -23,7 +23,7 @@ current capabilities. See `GOAL.md`, `plans/PLAN.md`, and `AGENT.md` for the pre
 
 ## Try it
 
-- **Playground** — [noise-lang.dev/play](https://noise-lang.dev/play) runs the real engine in
+- **Playground** — [noiselang.com/play](https://noiselang.com/play) runs the real engine in
   your browser (compiled to WebAssembly). Pick an example or share a program via link.
 - **CLI** — install from crates.io, then run a file or open the REPL:
 
@@ -96,7 +96,7 @@ Beyond the core:
 
 The full specification is [`LANG.md`](LANG.md). The compact "how to write correct Noise" guide is
 the agent skill, [`.claude/skills/noise-lang/SKILL.md`](.claude/skills/noise-lang/SKILL.md),
-rendered for humans at [noise-lang.dev/skill](https://noise-lang.dev/skill).
+rendered for humans at [noiselang.com/skill](https://noiselang.com/skill).
 
 ### Two examples
 
@@ -135,7 +135,7 @@ WebAssembly behind a small typed API. The `.wasm` binary lives **inside** the pa
 emitted as an asset of *your* build by any bundler that understands
 `new URL(..., import.meta.url)` (Vite, Rollup, webpack 5, esbuild) — no copying files into
 `public/`, no CDN, no runtime configuration. It's the exact engine behind the
-[playground](https://noise-lang.dev/play).
+[playground](https://noiselang.com/play).
 
 ```sh
 npm add @noiselang/core   # or: pnpm add / yarn add
@@ -167,7 +167,7 @@ inspector. Full API, types, and bundler notes: [`packages/core/README.md`](packa
 This repo ships a **skill** that teaches a coding agent to write correct, idiomatic Noise — the
 mental model, the module/builtin surface, the idioms, and the hazards
 ([`.claude/skills/noise-lang/SKILL.md`](.claude/skills/noise-lang/SKILL.md), also rendered as
-human docs at [noise-lang.dev/skill](https://noise-lang.dev/skill)).
+human docs at [noiselang.com/skill](https://noiselang.com/skill)).
 
 Install it into any agent with [`vercel-labs/skills`](https://github.com/vercel-labs/skills) — no
 install needed, `npx` runs it:
@@ -204,5 +204,5 @@ noise-lang` to undo.)
 | [`crates/noise-wasm`](crates/noise-wasm) | WebAssembly bindings for the engine. |
 | [`packages/core`](packages/core) | [`@noiselang/core`](packages/core) — the npm package wrapping the WASM engine. |
 | [`examples/`](examples) | Self-contained, commented `.noise` programs. |
-| [`packages/www/`](packages/www) | [noise-lang.dev](https://noise-lang.dev) — site, playground. |
+| [`packages/www/`](packages/www) | [noiselang.com](https://noiselang.com) — site, playground. |
 | [`LANG.md`](LANG.md) | The language specification. |

@@ -221,7 +221,7 @@ and `@noiselang/core` (npm); they ship together. Commit the generated `.changese
 merging it to `master` opens (or updates) the **📦 Release** PR, and merging that publishes.
 
 Skip the changeset only when nothing user-visible moved: docs, tests, refactors, `plans/`, and
-`packages/www` (the website is `private` and ignored by changesets — Netlify deploys it).
+`packages/www` (the website is `private` and ignored by changesets — Cloudflare Pages deploys it).
 
 Full details, including the OIDC publish chain and its failure modes, live in `CONTRIBUTE.md`.
 

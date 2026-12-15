@@ -1,0 +1,30 @@
+---
+// Served by Cloudflare Pages for any path that doesn't exist. Without a 404.html, Pages treats the
+// site as a single-page app and answers every unknown URL with the home page and a 200.
+import Layout from '../layouts/Layout.astro';
+import TopBar from '../components/TopBar.astro';
+---
+
+<Layout title="Not found — noise~lang" description="This page doesn't exist.">
+  <TopBar />
+
+  <main class="measure missing">
+    <p class="missing-kicker">404</p>
+    <h1 class="missing-title">Nothing here</h1>
+    <p class="missing-lede">
+      This page doesn't exist, or it moved. Try <a href="/play">the playground</a> or
+      <a href="/skill">the language guide</a>.
+    </p>
+  </main>
+</Layout>
+
+<style>
+  .missing { padding-top: 2.4rem; padding-bottom: 4rem; }
+  .missing-kicker {
+    font-family: var(--sans); text-transform: uppercase; letter-spacing: 0.12em;
+    font-size: 0.72rem; color: var(--ink-faint); margin: 0 0 0.4rem;
+  }
+  .missing-title { font-size: 2rem; margin: 0 0 0.6rem; line-height: 1.15; }
+  .missing-lede { color: var(--ink-dim); line-height: 1.65; margin: 0; }
+  .missing-lede a { color: var(--link); }
+</style>

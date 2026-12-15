@@ -139,7 +139,7 @@ Severity: **P0** = user-reachable crash/hang · **P1** = wrong/misleading result
 
 | # | Where | Finding |
 |---|-------|---------|
-| H1 | `.github/` absent | **No CI.** AGENT.md mandates "clippy must stay clean" but `cargo clippy --all-targets` **fails today** (3 `approx_constant` errors in `flint.rs:636,644,645` test literals), `cargo fmt --check` fails, benches are broken (C1), and the JIT config is only tested by hand. The only automation is Netlify's site deploy. |
+| H1 | `.github/` absent | **No CI.** AGENT.md mandates "clippy must stay clean" but `cargo clippy --all-targets` **fails today** (3 `approx_constant` errors in `flint.rs:636,644,645` test literals), `cargo fmt --check` fails, benches are broken (C1), and the JIT config is only tested by hand. The only automation is the site deploy. |
 | H2 | `.gitignore:3` | `Cargo.lock` is ignored in a workspace shipping a binary — non-reproducible `cargo install`/CI, bad upstream releases land silently. Fix: commit it. |
 | H3 | `noise-core/Cargo.toml:24` | `serde_yaml 0.9.34` is archived/unmaintained (RUSTSEC-2024-0320), used only for frontmatter. Fix: `serde_yml`/`serde-yaml-ng` or a minimal hand parser; add `cargo-deny`/`audit` to CI. |
 | H4 | root `Cargo.toml` | No `[workspace.lints]`, no `[workspace.dependencies]` (wasm-bindgen and serde_json declared independently twice), edition 2021, no rustfmt/clippy config, zero `#![warn(missing_docs)]`. |

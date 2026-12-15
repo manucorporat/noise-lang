@@ -316,6 +316,6 @@ confirm a clean production build, and stop the dev server + browser when done.
 ## 13. Deploy
 
 Static output in `dist/` (`pnpm build`). Includes the fingerprinted `.wasm`. Any static host works;
-ensure `.wasm` is served with `application/wasm`. `site:` in `astro.config.mjs` is set to a
-placeholder (`noise-lang.dev`) — update it for real deploys. The GitHub link in the nav is a
+ensure `.wasm` is served with `application/wasm`. `site:` in `astro.config.mjs` is
+`https://noiselang.com`, the production domain. The GitHub link in the nav is a
 placeholder; wire it to the real repo.

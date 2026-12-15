@@ -1,6 +1,6 @@
 # @noiselang/core
 
-The [Noise](https://noise-lang.dev) probabilistic-language engine, compiled to WebAssembly and
+The [Noise](https://noiselang.com) probabilistic-language engine, compiled to WebAssembly and
 wrapped in a small typed API. Parse and run `.noise` programs — including variable introspection —
 from any JavaScript/TypeScript project.
 

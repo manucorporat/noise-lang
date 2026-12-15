@@ -15,7 +15,7 @@ const noiseGrammar = {
   name: 'noise',
 };
 
-// Cross-origin isolation for the dev + preview servers. Production sets these in netlify.toml; the
+// Cross-origin isolation for the dev + preview servers. Production sets these in public/_headers; the
 // local servers don't, so without this the browser withholds `SharedArrayBuffer` and the engine runs
 // its single-threaded build — and the WebGPU host (which needs the same isolation as the SAB bridge)
 // never activates. A tiny dev-only middleware mirrors the two production headers so `pnpm dev`
@@ -42,7 +42,7 @@ const crossOriginIsolation = {
 // adapter/SSR is needed. `vite.server.fs.allow` lets us `?raw`-import the .noise example files
 // that live in the repo's top-level `examples/` directory (outside this site root).
 export default defineConfig({
-  site: 'https://noise-lang.dev',
+  site: 'https://noiselang.com',
   markdown: {
     // /docs renders the agent skill (.claude/skills/noise-lang/SKILL.md) as Astro markdown.
     shikiConfig: { theme: 'github-light', langs: [noiseGrammar] },

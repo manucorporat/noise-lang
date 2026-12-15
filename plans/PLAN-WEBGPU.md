@@ -164,7 +164,7 @@ two arguments that originally settled it is now void:
    in PREGPU Track A *without* any async (native token; browser = terminate the worker). It can no
    longer be counted on async's side of the ledger.
 2. ~~"(b) needs cross-origin isolation, which we can't have"~~ — **false, and it was my error.**
-   `netlify.toml` sets `Cross-Origin-Opener-Policy: same-origin` +
+   `packages/www/public/_headers` sets `Cross-Origin-Opener-Policy: same-origin` +
    `Cross-Origin-Embedder-Policy: require-corp` **site-wide**, so the playground *is* cross-origin
    isolated and `SharedArrayBuffer`/`Atomics.wait` are available on it today. What `pool.ts` refuses
    is *requiring* isolation of everyone who installs `@noiselang/core` — so it feature-detects
@@ -191,7 +191,7 @@ came down clean once the whole native backend existed:
   remaining unique win is GPU for embedders who never set COOP/COEP, which is a nice-to-have, not the
   flagship.
 - **(b) needs zero evaluator changes**, and the flagship playground is *already* cross-origin
-  isolated (`netlify.toml`, site-wide) and *already* loads the `wasm-mt/` build with SAB. So
+  isolated (`packages/www/public/_headers`, site-wide) and *already* loads the `wasm-mt/` build with SAB. So
   `Atomics.wait` is available exactly where the GPU is wanted; everyone else falls back to today's
   wasm path — the same isolation tier the package already ships for threads (`pool.ts`), not a new one.
 - **Device on the main thread, not a second worker.** The engine worker blocks on a SAB flag, so it
@@ -429,7 +429,7 @@ decision, not a surprise.
   SAB, acquires a WebGPU device once (owns it for the page's life), and installs the `{type:'gpu'}`
   message handler; the worker gets the SAB at init. `astro.config.mjs` needs a tiny dev-only Vite
   plugin setting `Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy:
-  require-corp` (production already sets them in `netlify.toml`). Feature-detect + silent fallback to
+  require-corp` (production already sets them in `packages/www/public/_headers`). Feature-detect + silent fallback to
   today's wasm kernel on any non-isolated / no-WebGPU / declined path.
 
   **Build & test.** `build-wasm.sh` gains a `wasm-mt` variant with `--features wasm-threads,gpu`
@@ -456,7 +456,7 @@ decision, not a surprise.
       blocks: a shared `GPUDevice` across agents is explicitly allowed (gpuweb "Multi Explainer").
     - The async-engine alternative (bridge (a) / PREGPU `run_async`) is "normal WebGPU" but needs an
       async fork of the whole sync forcing/reduce stack on wasm; rejected for that reason — bridge (b)
-      reuses the already-present cross-origin isolation (`netlify.toml`) + blockable `wasm-mt` worker.
+      reuses the already-present cross-origin isolation (`packages/www/public/_headers`) + blockable `wasm-mt` worker.
     - **Net:** scope is not inflated, but it is *irreducibly browser-only to verify* (SAB protocol,
       `mapAsync` timing, main-thread device, feature-detect + fallback) — the Rust half mirrors the
       native-tested `gpu::try_reduce`. A future session with live Chrome + WebGPU (browser automation

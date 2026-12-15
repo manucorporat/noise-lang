@@ -51,13 +51,15 @@ the root `Cargo.toml` — both `[workspace.package] version` (which every crate 
 `noise-cli` — then refreshes `Cargo.lock`. Editing `[workspace.package] version` by hand does
 nothing: the next release overwrites it.
 
-The website (`packages/www`) is deployed via Netlify, is `private`, and is ignored by changesets — it
-never takes a version bump.
+The website (`packages/www`) is deployed via Cloudflare Pages, is `private`, and is ignored by
+changesets — it never takes a version bump. Pages builds every push to `master` from `packages/www`
+with `pnpm build` and publishes `dist/`; those settings live in the Pages project, and the response
+headers (cross-origin isolation, which wasm threads need) in `packages/www/public/_headers`.
 
 ### The website runs the released engine
 
 `packages/www` depends on `@noiselang/core` from **npm** (`^0.5.1`), not `workspace:*`. The published
-tarball ships both prebuilt `.wasm` binaries, so the Netlify build needs no Rust, no nightly and no
+tarball ships both prebuilt `.wasm` binaries, so the Pages build needs no Rust, no nightly and no
 wasm-pack — it installs and runs `astro build` (~8s instead of a full engine compile).
 
 The consequence is the thing to remember: **noiselang.com runs the last released engine, not master.**
