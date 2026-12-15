@@ -667,13 +667,17 @@ impl Reducer for CondMomentsReducer {
     }
 
     fn absorb(&self, acc: &mut MomentAcc, col: &[f32]) {
+        // The NaN test is a *select*, not a branch: a skipped lane adds `0` to the count and
+        // `+0.0` to both sums. Adding `+0.0` is an IEEE no-op on every value these sums can hold
+        // (they start at `+0.0`, and `x + 0.0 == x` for all `x` except `-0.0`, which a sum that
+        // started at `+0.0` never is), so the accumulator is bit-identical to the branchy loop —
+        // minus its mispredictions: a 50/50 condition cost ~3 ns/lane in pipeline flushes.
         for &x in col {
-            if !x.is_nan() {
-                let x = x as f64;
-                acc.count += 1;
-                acc.sum += x;
-                acc.sum_sq += x * x;
-            }
+            let keep = !x.is_nan();
+            let v = if keep { x as f64 } else { 0.0 };
+            acc.count += keep as u64;
+            acc.sum += v;
+            acc.sum_sq += v * v;
         }
     }
 
@@ -794,6 +798,62 @@ mod tests {
     /// The determinism guarantee: the reduced moments are **bit-for-bit identical** for any thread
     /// count, because chunks are fixed-seeded and merged in chunk-index order. This is the property
     /// that makes the answer independent of the machine's core count.
+    /// The branch-free conditional fold is the branchy one, bit for bit: a skipped lane adds
+    /// `+0.0`, which changes no sum. Checked on columns mixing NaN sentinels with negatives,
+    /// signed zeros, infinities and values whose squares overflow f32 (but not the f64 sums).
+    #[test]
+    fn cond_absorb_matches_the_branchy_fold_bit_for_bit() {
+        fn branchy(col: &[f32]) -> (u64, f64, f64) {
+            let (mut n, mut s, mut q) = (0u64, 0.0f64, 0.0f64);
+            for &x in col {
+                if !x.is_nan() {
+                    let x = x as f64;
+                    n += 1;
+                    s += x;
+                    q += x * x;
+                }
+            }
+            (n, s, q)
+        }
+        let mut z = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            z = z
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (z >> 40) as f32 / (1u32 << 24) as f32
+        };
+        let specials = [
+            -0.0f32,
+            0.0,
+            f32::INFINITY,
+            -1.0e30,
+            3.0e38,
+            f32::MIN_POSITIVE,
+        ];
+        for (case, nan_rate) in [0.0f32, 0.1, 0.5, 0.9, 1.0].into_iter().enumerate() {
+            for with_specials in [false, true] {
+                let col: Vec<f32> = (0..1024)
+                    .map(|i| {
+                        let u = next();
+                        if u < nan_rate {
+                            f32::NAN
+                        } else if with_specials && i % 37 == case {
+                            specials[i % specials.len()]
+                        } else {
+                            next() * 200.0 - 100.0
+                        }
+                    })
+                    .collect();
+                let mut acc = CondMomentsReducer.identity();
+                CondMomentsReducer.absorb(&mut acc, &col);
+                let (n, s, q) = branchy(&col);
+                assert_eq!(acc.count, n, "nan_rate {nan_rate}");
+                assert_eq!(acc.sum.to_bits(), s.to_bits(), "nan_rate {nan_rate}");
+                assert_eq!(acc.sum_sq.to_bits(), q.to_bits(), "nan_rate {nan_rate}");
+            }
+        }
+    }
+
     #[test]
     fn parallel_result_is_bit_identical_across_thread_counts() {
         let (eng, id) = pi_graph();

@@ -227,11 +227,23 @@ fn horner_f32(z: f32, c: &[f32]) -> f32 {
 }
 
 /// `ln(x)` for `x > 0`, f32 — [`ln`]'s algorithm on f32 fields (8-bit exponent, 23-bit mantissa).
+///
+/// The subnormal lift used to be a *recursive* call (`ln_f32(x·2²⁵) − 25·ln2`), and LLVM does not
+/// inline a recursive function — so every draw paid a real call from the fill loops. It is the
+/// same arithmetic spelled without recursion (a lifted subnormal is normal, so it only ever took
+/// the straight-line path), which lets [`ln_normal_f32`] inline into Box–Muller.
 pub fn ln_f32(x: f32) -> f32 {
-    use std::f32::consts::{LN_2, SQRT_2};
     if x > 0.0 && x < f32::MIN_POSITIVE {
-        return ln_f32(x * LN_SUBNORMAL_SCALE_F32) - LN_SUBNORMAL_CORR_F32;
+        return ln_normal_f32(x * LN_SUBNORMAL_SCALE_F32) - LN_SUBNORMAL_CORR_F32;
     }
+    ln_normal_f32(x)
+}
+
+/// [`ln_f32`]'s straight-line body: valid for a **normal** positive `x` (the bit-surgery reads the
+/// exponent field, which a subnormal leaves at zero).
+#[inline]
+fn ln_normal_f32(x: f32) -> f32 {
+    use std::f32::consts::{LN_2, SQRT_2};
     let bits = x.to_bits();
     let e0 = ((bits >> 23) & 0xff) as i32 - 127;
     let m_bits = (bits & 0x007f_ffff) | 0x3f80_0000;
@@ -276,23 +288,36 @@ fn cos_kernel_f32(r: f32) -> f32 {
     1.0 - 0.5 * z + z * z * horner_f32(z, &COS_COEFFS_F32)
 }
 
+/// Select the reduced-argument kernel and sign for quadrant `kq = k mod 4` — the f32 twin of
+/// [`quadrant`]'s table (cos: `c, -s, -c, s`; sin: `s, c, -s, -c`), computed **without control
+/// flow**: the magnitude is a bit-blend on the quadrant's parity, the sign an XOR of the sign bit.
+///
+/// It used to be the table spelled as `if kq == 1 { .. }` selects, which LLVM lowered to a branch
+/// tree inside the Box–Muller fill (it only did so while [`ln_f32`] was an opaque call in the
+/// same loop; with `ln` inlined it picks selects by itself — the explicit blend takes the choice
+/// away from the optimizer). The quadrant of `TAU·u` is uniformly random, so no predictor can
+/// learn that tree, and the flushes — not the polynomial's latency — were what bounded
+/// `fill_normal` (144 → 368 M draws/s on an M4 Pro once they were gone). A benchmark that
+/// re-fills the same lanes hides this completely: the predictor memorizes the quadrant sequence
+/// (up to ~16k lanes on this core) and reports the branch-free speed for the branchy code.
+///
+/// Bit-identical to the table for every input — negation *is* a sign-bit flip in IEEE 754, NaN
+/// and ±0 included (see `quadrant_f32_matches_the_table`) — so this changes no draw, and the
+/// emitters' `select` chains still transcribe the same values.
+#[inline]
 fn quadrant_f32(kq: i32, sin_r: f32, cos_r: f32, is_cos: bool) -> f32 {
-    let (q0, q1, q2, q3) = if is_cos {
-        (cos_r, -sin_r, -cos_r, sin_r)
+    let k = kq as u32;
+    // Even quadrants keep the function's own kernel, odd quadrants take the other one.
+    let (even, odd) = if is_cos {
+        (cos_r, sin_r)
     } else {
-        (sin_r, cos_r, -sin_r, -cos_r)
+        (sin_r, cos_r)
     };
-    let mut res = q0;
-    if kq == 1 {
-        res = q1;
-    }
-    if kq == 2 {
-        res = q2;
-    }
-    if kq == 3 {
-        res = q3;
-    }
-    res
+    let odd_mask = 0u32.wrapping_sub(k & 1); // all ones on an odd quadrant
+    let magnitude = (even.to_bits() & !odd_mask) | (odd.to_bits() & odd_mask);
+    // cos is negated in quadrants 1 and 2, sin in quadrants 2 and 3; bit 1 → the sign bit.
+    let negate = if is_cos { k.wrapping_add(1) & 2 } else { k & 2 };
+    f32::from_bits(magnitude ^ (negate << 30))
 }
 
 /// `cos(x)` in f32 — inline poly under [`TRIG_MAX_F32`], else the f64 library `cos` rounded to
@@ -301,24 +326,124 @@ fn quadrant_f32(kq: i32, sin_r: f32, cos_r: f32, is_cos: bool) -> f32 {
 /// round, so all three backends agree bit-for-bit on the fallback too.
 pub fn cos_f32(x: f32) -> f32 {
     if x.abs() >= TRIG_MAX_F32 {
-        return (x as f64).cos() as f32;
+        return cos_library_f32(x);
     }
-    let (r, k) = reduce_f32(x);
-    quadrant_f32(k & 3, sin_kernel_f32(r), cos_kernel_f32(r), true)
+    cos_poly_f32(x)
 }
 
 /// `sin(x)` in f32 (see [`cos_f32`] — same guard and f64-rounded fallback).
 pub fn sin_f32(x: f32) -> f32 {
     if x.abs() >= TRIG_MAX_F32 {
-        return (x as f64).sin() as f32;
+        return sin_library_f32(x);
     }
+    sin_poly_f32(x)
+}
+
+/// [`cos_f32`]'s in-range half: the range-reduced polynomial, with **no** guard. Straight-line
+/// arithmetic, so a column loop over it vectorizes; only meaningful for `|x| < TRIG_MAX_F32`
+/// (a NaN stays NaN; anything else out of range is garbage the caller must overwrite with
+/// [`cos_library_f32`] — see `bytecode::trig_column`).
+#[inline]
+pub fn cos_poly_f32(x: f32) -> f32 {
+    let (r, k) = reduce_f32(x);
+    quadrant_f32(k & 3, sin_kernel_f32(r), cos_kernel_f32(r), true)
+}
+
+/// [`sin_f32`]'s in-range half (see [`cos_poly_f32`]).
+#[inline]
+pub fn sin_poly_f32(x: f32) -> f32 {
     let (r, k) = reduce_f32(x);
     quadrant_f32(k & 3, sin_kernel_f32(r), cos_kernel_f32(r), false)
+}
+
+/// [`cos_f32`]'s out-of-range half: the f64 library `cos`, rounded to f32.
+///
+/// `#[cold] #[inline(never)]` on purpose. `f64::cos` is an LLVM intrinsic the optimizer is free to
+/// *speculate*: inlined into a column loop, the vectorizer if-converts the range guard and calls
+/// libm for **every** lane, then selects the polynomial's result anyway (measured: the `sin`/`cos`
+/// lane ops got 2× slower the moment their loop became vectorizable). An opaque cold call cannot
+/// be speculated, so the fallback is only ever paid by the lanes that need it.
+#[cold]
+#[inline(never)]
+pub fn cos_library_f32(x: f32) -> f32 {
+    (x as f64).cos() as f32
+}
+
+/// [`sin_f32`]'s out-of-range half (see [`cos_library_f32`]).
+#[cold]
+#[inline(never)]
+pub fn sin_library_f32(x: f32) -> f32 {
+    (x as f64).sin() as f32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The branch-free quadrant fix-up is the old select table, bit for bit — every quadrant,
+    /// both functions, and the values a sign flip could plausibly get wrong (±0, NaN, ±inf).
+    #[test]
+    fn quadrant_f32_matches_the_table() {
+        /// The table as it was written before (cos: c, -s, -c, s; sin: s, c, -s, -c).
+        fn table(kq: i32, sin_r: f32, cos_r: f32, is_cos: bool) -> f32 {
+            let (q0, q1, q2, q3) = if is_cos {
+                (cos_r, -sin_r, -cos_r, sin_r)
+            } else {
+                (sin_r, cos_r, -sin_r, -cos_r)
+            };
+            match kq {
+                1 => q1,
+                2 => q2,
+                3 => q3,
+                _ => q0,
+            }
+        }
+        let vals = [
+            0.0f32,
+            -0.0,
+            0.25,
+            -0.75,
+            1.0,
+            f32::MIN_POSITIVE,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ];
+        for kq in 0..4 {
+            for &s in &vals {
+                for &c in &vals {
+                    for is_cos in [true, false] {
+                        assert_eq!(
+                            quadrant_f32(kq, s, c, is_cos).to_bits(),
+                            table(kq, s, c, is_cos).to_bits(),
+                            "kq={kq} s={s} c={c} is_cos={is_cos}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `ln_f32` without the recursion still lifts subnormals: same value as the f64 library `ln`
+    /// to f32 precision across the subnormal range, and continuous at the normal boundary.
+    #[test]
+    fn ln_f32_handles_subnormals_without_recursion() {
+        for x in [
+            f32::from_bits(1), // smallest subnormal
+            f32::from_bits(0x0000_ffff),
+            f32::from_bits(0x007f_ffff), // largest subnormal
+            f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE * 2.0,
+        ] {
+            let got = ln_f32(x);
+            let want = (x as f64).ln() as f32;
+            assert!(
+                ((got - want) / want).abs() < 1e-6,
+                "ln_f32({x:e}) = {got}, libm {want}"
+            );
+        }
+    }
 
     /// The f32 polynomials must track libm to within a few f32 ulps over the ranges the lane ops
     /// exercise — the Track B bar (f32 carries ~7 decimal digits; Monte-Carlo noise dwarfs the
