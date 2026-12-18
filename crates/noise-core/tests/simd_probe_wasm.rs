@@ -12,8 +12,18 @@
 //! SIMD is slower, and this is with the vector kernel issuing strictly fewer instructions (4 vector
 //! xoshiro steps vs 8 scalar, for the same 4 samples). Same verdict as NEON, same reason.
 //!
-//! Conclusion: no vector emitter. It would cost several hundred lines across `wasm_emit`, plus a
-//! vectorized `approx` and a second conformance oracle, to make the dominant graph class slower.
+//! Conclusion at the time: no vector emitter. It would cost several hundred lines across
+//! `wasm_emit`, plus a vectorized `approx` and a second conformance oracle, to make the dominant
+//! graph class slower.
+//!
+//! **Superseded (2026-12).** That verdict was about a kernel that vectorizes *everything*, the RNG
+//! included — and it still holds: with f32 lanes and the squares64 hash, a kernel that hashes in
+//! `i64x2` measured 0.56× (pi) and 0.73× (a polynomial) of the scalar one. What the probe never
+//! tried is the **hybrid**: keep the hash in scalar `i64`, so it stays on the integer ports, and
+//! do only the float work in `f32x4`. That removes the port contention this file and
+//! `simd_probe.rs` blame, and it wins everywhere: 1.6× on pi, 2.4× on a polynomial, 2.7× on
+//! normals, with byte-identical columns. `wasm_emit` now emits exactly that and nothing else —
+//! see its module doc. The probe below is kept as the record of the all-vector result.
 //!
 //! Reproduce:
 //!   cargo test -p noise-core --release -- --ignored --nocapture dump_simd_probe_wasm

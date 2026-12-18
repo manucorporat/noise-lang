@@ -47,7 +47,7 @@ pollster = { version = "0.4", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
-wasmi = "1.1"
+wasmi = { version = "1.1", features = ["simd"] }
 # Assembles the hand-written SIMD probe kernel (tests/simd_probe.wat) — see tests/simd_probe.rs.
 wat = "1"
 

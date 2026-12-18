@@ -10,7 +10,8 @@
 //! It plugs into the exact same [`Backend`]/[`Program`]/[`Runner`] seam the interpreter and the
 //! other codegen backends use, so on `wasm32` [`crate::backend::compile_root`] transparently routes profitable graphs
 //! here (and falls back to the interpreter for everything the gate rejects, or if instantiation
-//! fails — e.g. the main-thread sync-compile size limit). Correctness is never at stake, only speed.
+//! fails — a browser without WebAssembly SIMD, which the kernels are written in, or the
+//! main-thread sync-compile size limit). Correctness is never at stake, only speed.
 //!
 //! One instance per runner, not per program. With the `wasm-threads` feature, `reduce::run_reduction`
 //! fans out across Web Workers, so several [`Runner`]s drive one program concurrently — and each
@@ -36,8 +37,8 @@ use crate::wasm_emit::{emit_for, emit_for_roots};
 // calls. Instances are **content-addressed**: `nz_kernel_new` hashes the kernel bytes and reuses a
 // live instance for identical kernels (re-running the same program is the common case — no recompile,
 // no leak), with an LRU cap bounding the registry. It returns a handle (>= 0), or -1 if the module
-// can't be instantiated (e.g. the main-thread sync-compile size limit) — the caller then falls back
-// to the interpreter.
+// can't be instantiated (a browser without WebAssembly SIMD, which every kernel needs, or the
+// main-thread sync-compile size limit) — the caller then falls back to the interpreter.
 //
 // **Liveness (finding C5).** `nz_kernel_new` inserts/refreshes the returned handle as the
 // most-recent entry and evicts strictly oldest-first, so a kernel that was just created or reused —
@@ -61,9 +62,9 @@ let _next = 1;
 // round-half-away-from-zero, matching Rust's f64::round (Math.round rounds half toward +inf).
 const _round = (x) => { const a = Math.floor(Math.abs(x) + 0.5); return x < 0 ? -a : a; };
 // `ln` is inlined; `sin`/`cos` are inlined but re-imported for the large-argument fallback
-// (finding C3); `exp` is imported to match the interpreter (finding C9); `sqrt` is imported
-// because V8/arm64 regresses ~30% on large kernel bodies with inline `f64.sqrt` (2026-07-14).
-const _imports = { m: { atan: Math.atan, round: _round, pow: Math.pow, sin: Math.sin, cos: Math.cos, exp: Math.exp, sqrt: Math.sqrt } };
+// (finding C3); `exp` is imported to match the interpreter (finding C9). `sqrt` is not here: the
+// kernel uses the `f32x4.sqrt` instruction.
+const _imports = { m: { atan: Math.atan, round: _round, pow: Math.pow, sin: Math.sin, cos: Math.cos, exp: Math.exp } };
 
 function _hash(bytes) { // FNV-1a over the kernel bytes (cheap; bytes are small and run once per program)
   let h = 0x811c9dc5;
