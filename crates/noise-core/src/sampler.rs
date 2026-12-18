@@ -539,13 +539,9 @@ pub fn grid_moments(graph: &RvGraph, roots: &[RvId], n: usize, seed: u64) -> Res
     let mut count = 0u64;
     for_each_joint_batch(graph, roots, n, seed, |cols, take| {
         for j in 0..k {
-            let col = cols[j];
-            let (mut s, mut sq) = (0.0f64, 0.0f64);
-            for &x in &col[..take] {
-                let x = x as f64;
-                s += x;
-                sq += x * x;
-            }
+            // The same algebraic column kernel the moments reducer folds with (it was the naive
+            // strict `sum += x` loop here — one serial chain per element column).
+            let (s, sq) = crate::num::power_sums(&cols[j][..take]);
             sum[j] += s;
             sum_sq[j] += sq;
         }
@@ -585,7 +581,8 @@ pub fn grid_draws(graph: &RvGraph, roots: &[RvId], n: usize, seed: u64) -> Resul
 /// The full `k×k` correlation matrix over a set of roots in ONE joint pass — the forcing path behind
 /// the element-vs-element heatmap (`corr` of a vector). Accumulates per-element `Σx`/`Σx²` and the
 /// pairwise `Σxᵢxⱼ`, then forms Pearson correlations. Row-major `k*k`; the diagonal is 1 (a constant
-/// element, zero variance, correlates 0 with everything). `O(k²)` per lane, so the caller caps `k`.
+/// element, zero variance, correlates 0 with everything). `O(k²)` dot products per batch, so the
+/// caller caps `k`.
 pub fn corr_matrix(graph: &RvGraph, roots: &[RvId], n: usize, seed: u64) -> Result<Vec<f64>> {
     let k = roots.len();
     if k == 0 || n == 0 {
@@ -593,19 +590,19 @@ pub fn corr_matrix(graph: &RvGraph, roots: &[RvId], n: usize, seed: u64) -> Resu
     }
     let mut sum = vec![0.0f64; k];
     let mut cross = vec![0.0f64; k * k]; // upper triangle filled; symmetrized at the end
-    let mut vals = vec![0.0f64; k];
     let mut count = 0u64;
+    // Column-major: one dot product per pair per batch, not `k²` scalar updates per lane. Every
+    // `cross[i][j]` is then a plain reduction over two contiguous columns — the shape the
+    // algebraic kernels in `num` vectorize — and the batch's `k` columns (4 KiB each) stay in L1
+    // across the `k²/2` passes.
     for_each_joint_batch(graph, roots, n, seed, |cols, take| {
-        for lane in 0..take {
-            for i in 0..k {
-                vals[i] = cols[i][lane] as f64;
-            }
-            for i in 0..k {
-                sum[i] += vals[i];
-                let row = i * k;
-                for j in i..k {
-                    cross[row + j] += vals[i] * vals[j];
-                }
+        for i in 0..k {
+            let a = &cols[i][..take];
+            let (s, sq) = crate::num::power_sums(a);
+            sum[i] += s;
+            cross[i * k + i] += sq;
+            for j in i + 1..k {
+                cross[i * k + j] += crate::num::dot_f64(a, &cols[j][..take]);
             }
         }
         count += take as u64;

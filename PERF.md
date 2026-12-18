@@ -47,7 +47,7 @@ P(X^2 + Y^2 < 1)` and the engine, with zero tuning, gives you:
 | a fused kernel keeping intermediates in registers | graph → one machine-code/WASM loop |
 | an inlined, fast, seedable PRNG | xoshiro256++ inlined into the kernel |
 | latency hiding for the RNG dependency chain | 4 interleaved independent streams |
-| a vectorized moment accumulator | 8-lane power-sum reduction |
+| a vectorized moment accumulator | power-sum reduction, vectorized by the compiler |
 | a work-stealing thread pool + a deterministic merge | automatic, bit-identical across core counts |
 | a SIMD-friendly data layout | columnar batches |
 
@@ -180,6 +180,11 @@ per-element divide that ran *slower than generation*. We rewrote it as raw power
 the reduction step**, turning it from the ceiling into a rounding error. Without this, none of the
 codegen wins above would be visible end-to-end.
 
+Since Rust 1.98 the eight hand-unrolled lanes are gone (except on wasm32 without SIMD): the fold
+is the naive `sum += x` loop written with the **algebraic float operators**, which license the
+compiler to reassociate the sum and pick the accumulator layout itself — another 1.6–1.8× on the
+fold (see "Algebraic float operators" below).
+
 ### 7. Profitability gate (never lose)
 
 A graph still dominated by a *real* per-draw call is faster on the interpreter's vectorized column
@@ -277,6 +282,68 @@ End to end, whole programs through `noise_core::run`, all 14 cores, M4 Pro, rust
 | `corr` of 64 normals, 10⁵ | 147.4 | 121.0 | **1.22×** |
 | TurboQuant D_mse (b=4), 2²⁰ | 932.7 | 470.5 | **1.98×** |
 | TurboQuant D_prod (b=4), 2²⁰ | 1311 | 613.3 | **2.14×** |
+
+## Algebraic float operators (Rust 1.98): where a reduction was the bottleneck
+
+Rust 1.98 stabilized the **algebraic float operators** (`f32::algebraic_add` & co.): per-operation
+permission for the compiler to treat floats as real numbers — reassociate, fuse a multiply into an
+add, turn a division into a reciprocal multiply — without `-ffast-math`'s NaN/inf assumptions
+(LLVM `reassoc contract arcp nsz`; *not* `nnan`/`ninf`).
+
+They help exactly one shape: a **reduction**. IEEE addition is not associative, so a strict
+`sum += x` loop is one serial dependency chain the compiler may not reorder — it can neither
+split it across vector accumulators nor fuse into it. An elementwise op has no order to relax,
+which is why the pass above owed them nothing. The engine has three reductions:
+
+- the **moments fold** (`num::power_sums`): the naive loop with algebraic ops replaces eight
+  hand-unrolled strict lanes and beats them **1.6–1.8×** (6.5 → 11 G elem/s; 5.5× the naive
+  strict loop). The compiler picks 16 lanes per accumulator and fuses `x·x` into the add.
+- the **conditional fold** (`num::power_sums_skip_nan`): the select-based loop of the previous
+  pass, now vectorized — another **2×** (1.8 → 3.6 G elem/s) at any condition rate.
+- **dot products**: `rand::rotation`'s Gram–Schmidt (`bytecode::gram_schmidt_rows`, NEON `fmla`
+  over four f32 lanes) and the correlation matrix's cross-moments (`num::dot_f64`: 2.1 → 10.6
+  G elem/s; `sampler::corr_matrix` was restructured from `k²` scalar updates per lane to one dot
+  product per pair per batch so that it *is* a reduction).
+
+What it costs: the low bits of `Σx²` are no longer pinned across targets, compiler versions and
+debug/release builds (no test or contract pinned them; reported estimates are rounded to their
+standard error). Within one build results stay bit-identical across thread counts and staged vs
+single runs, because each algebraic kernel is `#[inline(never)]` — one machine-code copy, one
+association. Indicator and integer columns (`P(...)`, dice) sum exactly under any association,
+so those programs print bit-identical results before and after.
+
+One target where the licence buys nothing: **wasm32 without `simd128`** (how the browser build
+ships). With no vector units to fill, LLVM leaves the algebraic sum as the same single serial
+chain as the strict one — 0.47× the hand-unrolled lanes in V8 — so that target keeps the manual
+lanes (`num::power_sums_lanes8`, and the same fallback inside `dot_f64`).
+
+End to end (same setup as above; "before" is the previous section's "after"):
+
+| program | before | after | |
+|---|---:|---:|---:|
+| `4 * P(X*X + Y*Y < 1)`, 2²⁷ draws | 25.5 | 23.6 | 1.08× |
+| `E(A + B)` two dice, 2²⁷ | 45.9 | 44.2 | 1.04× |
+| `poly_deep`, 2²⁷ | 31.3 | 27.6 | **1.13×** |
+| `poly_wide`, 2²⁶ | 44.4 | 43.8 | 1.01× |
+| `P(A \| C)`, 50% condition, 2²⁷ | 31.9 | 28.0 | **1.14×** |
+| `E(X \| C)`, 10% condition, 2²⁷ | 30.6 | 27.0 | **1.13×** |
+| `E(D \| D > 3)` die, 2²⁷ | 33.1 | 28.7 | **1.15×** |
+| `E(Z \| Z > 1)` normal, 2²⁶ | 26.2 | 24.0 | 1.09× |
+| `E(X + Y)` two normals, 2²⁶ | 42.4 | 41.5 | 1.02× |
+| `normal_poly`, 2²⁶ | 30.2 | 29.1 | 1.04× |
+| `E(sin(X) * cos(X))`, 2²⁶ | 14.9 | 13.8 | 1.08× |
+| `P(X > 1)` exponential, 2²⁷ | 43.1 | 41.3 | 1.04× |
+| `rotation(8)`, 2²² | 180.8 | 159.2 | **1.14×** |
+| `rotation(20)`, 2²⁰ | 418.8 | 318.7 | **1.31×** |
+| `rotation(64)`, 2¹⁷ | 11486 | 4987 | **2.30×** |
+| `corr` of 64 uniforms, 10⁵ | 105.6 | 24.1 | **4.38×** |
+| `corr` of 64 normals, 10⁵ | 121.0 | 39.4 | **3.07×** |
+| TurboQuant D_mse (b=4), 2²⁰ | 470.5 | 373.4 | **1.26×** |
+| TurboQuant D_prod (b=4), 2²⁰ | 613.3 | 513.3 | **1.19×** |
+
+Most programs barely move: once the fold costs ~0.1 ns per sample, generating the sample is 5–10×
+that. The operators pay where the reduction *is* the program — conditional queries, `rotation(d)`
+(growing with `d`, as the O(d³) orthogonalization takes over), and `corr` of a vector.
 
 ---
 

@@ -4,7 +4,8 @@ Guidance for an AI agent (or any new contributor) working in this repo. Records
 **verified facts about the code as it exists today**. For the language's intent see
 `GOAL.md`; for the exact syntax/semantics see `LANG.md`; for the roadmap and locked
 architecture decisions see `plans/PLAN.md`. Facts below confirmed by running `cargo test` /
-`cargo run` on Rust 1.89.
+`cargo run` on Rust 1.89 (the minimum is now **Rust 1.98** — `rust-version` in the workspace
+manifest — for the algebraic float operators in `num.rs`/`bytecode.rs`).
 
 ## What this is
 
