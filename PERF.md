@@ -215,6 +215,71 @@ parallel win shows up on the high-precision queries that actually need it.)
 
 ---
 
+## The 2026-12 CPU pass: the interpreter's loops, measured again
+
+A measurement pass over the interpreter found that two statements above were not true of the code. Fixing them is the
+largest CPU win since the fused kernels, and **changes no result**: every program prints the same
+estimate *and the same standard error, bit for bit* (checked on the table below; the cross-backend
+conformance suites pass unmodified).
+
+**1. The VM's lane loops now actually vectorize.** Technique 1 describes "one `match` dispatch per
+1024 draws". The code said `for k in 0..BATCH { regs[dst][k] = apply_bin(op, regs[a][k],
+regs[b][k]) }`, and the compiler could not deliver that: `regs[dst]` may alias an operand, so it
+reloaded both column pointers, re-checked both bounds and re-dispatched through a jump table **on
+every lane** — scalar code, ~0.7 ns per lane per instruction (26 instructions per lane for one
+`fadd`). The elementwise instructions now run per-op kernels over plain slices
+(`bytecode::{un,bin,select}_column`), each a monomorphic loop LLVM vectorizes (12 instructions
+per 16 lanes), writing a **spare column that is then swapped with `dst`** — a pointer swap, since
+registers are boxed columns. (The first cut wrote a zeroed stack scratch and copied it into
+`dst`: a 4 KiB `bzero` plus a 4 KiB `memcpy` per instruction, found in the disassembly and worth
+another 1.5× on `poly_deep`.) `sin`/`cos` take a two-pass column (polynomial on every lane,
+then a cold library fallback for the rare out-of-range ones) — a single guarded loop gets
+if-converted into a libm call on *every* lane.
+
+**2. Box–Muller was misprediction-bound, not latency-bound.** The quadrant fix-up of the inline
+`sin`/`cos` compiled to a branch tree on a uniformly random quadrant, which no predictor can
+learn. Two things put it there, and either fix alone removes it: `ln_f32` was recursive (its
+subnormal path), hence never inlined, and with an opaque call in the loop LLVM kept the fix-up
+as branches; and the fix-up was written as `if`s. `ln_f32` is now non-recursive and the
+quadrant an explicit bit-blend (`approx::quadrant_f32`), which also lets the VM's `sin`/`cos`
+column vectorize: `fill_normal` **126 → 350 M draws/s**. (A benchmark that re-fills the *same*
+short column cannot see any of this: the predictor memorizes the quadrant sequence — up to ~16k
+lanes on an M4 — and the mispredictions vanish. Measure fills over fresh lanes.)
+
+**3. Conditional moments no longer branch per lane.** `P(A | C)` folds a NaN-sentinel column; the
+skip is now a select that adds `+0.0` (an IEEE no-op, so the sums are the same bits). A 50/50
+condition used to cost ~3 ns/lane in pipeline flushes.
+
+Also: `rand::rotation`'s Gram–Schmidt borrows rows as slices instead of indexing `m[r*d + c]`
+(no bounds checks, vectorized projection update; same ops in the same order).
+
+End to end, whole programs through `noise_core::run`, all 14 cores, M4 Pro, rustc 1.98.1, best of
+7 (ms):
+
+| program | before | after | |
+|---|---:|---:|---:|
+| `4 * P(X*X + Y*Y < 1)`, 2²⁷ draws | 59.6 | 25.5 | **2.34×** |
+| `E(A + B)` two dice, 2²⁷ | 54.2 | 45.9 | **1.18×** |
+| `poly_deep`, 2²⁷ | 204.1 | 31.3 | **6.52×** |
+| `poly_wide`, 2²⁶ | 114.5 | 44.4 | **2.58×** |
+| `P(A \| C)`, 50% condition, 2²⁷ | 123.3 | 31.9 | **3.87×** |
+| `E(X \| C)`, 10% condition, 2²⁷ | 57.3 | 30.6 | **1.87×** |
+| `E(D \| D > 3)` die, 2²⁷ | 117.4 | 33.1 | **3.55×** |
+| `E(Z \| Z > 1)` normal, 2²⁶ | 67.6 | 26.2 | **2.58×** |
+| `E(X + Y)` two normals, 2²⁶ | 95.0 | 42.4 | **2.24×** |
+| `normal_poly`, 2²⁶ | 145.2 | 30.2 | **4.81×** |
+| `E(sin(X) * cos(X))`, 2²⁶ | 110.7 | 14.9 | **7.43×** |
+| `P(X > 1)` exponential, 2²⁷ | 52.6 | 43.1 | **1.22×** |
+| `rotation(8)`, 2²² | 368.3 | 180.8 | **2.04×** |
+| `rotation(20)`, 2²⁰ | 672.0 | 418.8 | **1.60×** |
+| `rotation(64)`, 2¹⁷ | 15908 | 11486 | **1.38×** |
+| `corr` of 64 uniforms, 10⁵ | 104.2 | 105.6 | 0.99× |
+| `corr` of 64 normals, 10⁵ | 147.4 | 121.0 | **1.22×** |
+| TurboQuant D_mse (b=4), 2²⁰ | 932.7 | 470.5 | **1.98×** |
+| TurboQuant D_prod (b=4), 2²⁰ | 1311 | 613.3 | **2.14×** |
+
+---
+
 ## End-to-end: interpreter vs the retired JIT (native, historical)
 
 Full `P()`-style workload: 1,000,000 samples + moments reduction, multicore, median M samples/sec.

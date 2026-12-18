@@ -250,9 +250,9 @@ pub fn compile_roots(graph: &RvGraph, roots: &[RvId]) -> (Program, Vec<Reg>) {
 /// cache for the next reader instead of being one of hundreds of columns streamed per batch.
 ///
 /// **Values are unchanged.** The draw stream is keyed on the graph, not the register
-/// ([`crate::kernel::source_ordinals`]); every elementwise op reads its operands (into locals, or via a
-/// scratch column for gather) before writing `dst`, so a `dst` that reuses a just-freed operand's
-/// column computes in place, correctly. The bit-exact conformance suite (interp vs wasm) pins it.
+/// ([`crate::kernel::source_ordinals`]); every elementwise op finishes reading its operands before `dst` is
+/// written (it computes into a spare column that is then swapped in, or a scratch column for
+/// gather), so a `dst` that reuses a just-freed operand's column is still correct. The bit-exact conformance suite (interp vs wasm) pins it.
 ///
 /// Returns `(new_n_regs, remap)` with `remap[old] == new`; the caller remaps its root(s). Columns that
 /// are never read (a shaped source's phantom scalar slot) are simply never allocated.
@@ -653,6 +653,21 @@ fn lower(
     memo[&id]
 }
 
+thread_local! {
+    /// The elementwise instructions' output column, parked here between batches so a batch costs
+    /// no allocation. Any `BATCH`-long column will do — its contents are fully overwritten before
+    /// they are read — and it changes identity on every swap with a register.
+    static SPARE_COLUMN: std::cell::Cell<Option<Box<[f32]>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The spare column as the fixed-size array the column kernels write.
+#[inline(always)]
+fn spare_column(spare: &mut Box<[f32]>) -> &mut [f32; BATCH] {
+    (&mut spare[..])
+        .try_into()
+        .expect("register columns are BATCH lanes long")
+}
+
 /// Run one batch: fill every register column for `BATCH` lanes by walking the instructions.
 ///
 /// Because first-cut allocation is one-register-per-node, `dst` is always distinct from
@@ -671,6 +686,10 @@ pub fn run_batch(
     inputs: &[f64],
 ) {
     use crate::rng;
+    // One spare column per thread, parked between batches (see the elementwise arms below).
+    let mut spare = SPARE_COLUMN
+        .take()
+        .unwrap_or_else(|| vec![0.0f32; BATCH].into_boxed_slice());
     for inst in &program.insts {
         match *inst {
             Inst::Uniform { dst, src, lo, hi } => {
@@ -727,30 +746,32 @@ pub fn run_batch(
                     *x = v;
                 }
             }
+            // The three elementwise arms compute into the spare column and then SWAP it with
+            // `dst` — a pointer swap, since registers are boxed columns (see `un_column`).
+            // Register reuse means `dst` may BE an operand; the spare is what lets the kernels
+            // read plain shared slices that cannot alias their output — the precondition for the
+            // per-op loops to vectorize. `dst`'s old column becomes the next spare.
             Inst::Un { dst, op, a } => {
-                let (dst, a) = (dst as usize, a as usize);
-                for k in 0..BATCH {
-                    let x = regs[a][k];
-                    regs[dst][k] = apply_un(op, x);
-                }
+                un_column(op, &regs[a as usize], spare_column(&mut spare));
+                std::mem::swap(&mut regs[dst as usize], &mut spare);
             }
             Inst::Bin { dst, op, a, b } => {
-                let (dst, a, b) = (dst as usize, a as usize, b as usize);
-                for k in 0..BATCH {
-                    let xa = regs[a][k];
-                    let xb = regs[b][k];
-                    regs[dst][k] = apply_bin(op, xa, xb);
-                }
+                bin_column(
+                    op,
+                    &regs[a as usize],
+                    &regs[b as usize],
+                    spare_column(&mut spare),
+                );
+                std::mem::swap(&mut regs[dst as usize], &mut spare);
             }
             Inst::Select { dst, cond, a, b } => {
-                let (dst, cond, a, b) = (dst as usize, cond as usize, a as usize, b as usize);
-                for k in 0..BATCH {
-                    regs[dst][k] = if regs[cond][k] != 0.0f32 {
-                        regs[a][k]
-                    } else {
-                        regs[b][k]
-                    };
-                }
+                select_column(
+                    &regs[cond as usize],
+                    &regs[a as usize],
+                    &regs[b as usize],
+                    spare_column(&mut spare),
+                );
+                std::mem::swap(&mut regs[dst as usize], &mut spare);
             }
             Inst::Gather { dst, table, index } => {
                 // Per lane: round the index, clamp into `0..len`, copy that element's lane value.
@@ -821,50 +842,9 @@ pub fn run_batch(
                 // turboquant's b=1 distortion is 0.347221 either way. Keeping it f32 makes rotation
                 // consistent with the rest of the engine and lets the GPU take turboquant without a
                 // precision fork (the f64 reference lives in git history if it is ever wanted back).
-                let d = d as usize;
-                let dd = d * d;
-                let buf = &mut arrs[dst as usize];
-                const SCALE24: f32 = 1.0 / (1u32 << 24) as f32;
-                let mut m = vec![0.0f32; dd];
-                for k in 0..BATCH {
-                    let mut draws = rng::CellStream::new(key, stream, lane0.wrapping_add(k as u32));
-                    // Box–Muller in f32, matching `wgsl_emit`'s rotation fill: `u1` from the top 24
-                    // bits of the first u48 (+0.5 keeps it off zero, so `ln` is safe), `u2` from the
-                    // second; theta ∈ [0, 2π) stays inside `approx::TRIG_MAX_F32`.
-                    let mut e = 0;
-                    while e < dd {
-                        let hi0 = (draws.next_u48() >> 24) as u32;
-                        let hi1 = (draws.next_u48() >> 24) as u32;
-                        let u1 = (hi0 as f32 + 0.5) * SCALE24;
-                        let r = (-2.0f32 * crate::approx::ln_f32(u1)).sqrt();
-                        let theta = std::f32::consts::TAU * (hi1 as f32 * SCALE24);
-                        m[e] = r * crate::approx::cos_f32(theta);
-                        if e + 1 < dd {
-                            m[e + 1] = r * crate::approx::sin_f32(theta);
-                        }
-                        e += 2;
-                    }
-                    for r in 0..d {
-                        for p in 0..r {
-                            let mut dot = 0.0f32;
-                            for c in 0..d {
-                                dot += m[r * d + c] * m[p * d + c];
-                            }
-                            for c in 0..d {
-                                m[r * d + c] -= dot * m[p * d + c];
-                            }
-                        }
-                        let mut normsq = 0.0f32;
-                        for c in 0..d {
-                            normsq += m[r * d + c] * m[r * d + c];
-                        }
-                        let inv = 1.0 / normsq.sqrt();
-                        for c in 0..d {
-                            m[r * d + c] *= inv;
-                        }
-                    }
-                    buf[k * dd..(k + 1) * dd].copy_from_slice(&m);
-                }
+                // The whole per-batch fill lives in `fill_rotation`, out of line like the other
+                // column kernels.
+                fill_rotation(key, stream, d as usize, lane0, &mut arrs[dst as usize]);
             }
             Inst::ArrIndex { dst, arr, index } => {
                 // Per lane: `Inst::Gather`'s exact index semantics (ties-away `round`; NaN index →
@@ -893,6 +873,177 @@ pub fn run_batch(
                 }
                 regs[dst as usize].copy_from_slice(&scratch);
             }
+        }
+    }
+    SPARE_COLUMN.set(Some(spare));
+}
+
+/// One column through a unary op: `out[k] = apply_un(op, a[k])`.
+///
+/// The `match` on `op` is **outside** the lane loop — one arm per variant, each a monomorphic
+/// loop over two plain slices — so every op the target has a vector instruction for (`neg`,
+/// `sqrt`, `floor`, the comparisons…) compiles to SIMD, and the libm-backed ones (`atan`, `exp`)
+/// at least lose the per-lane dispatch. The arms all call the one shared scalar kernel
+/// ([`apply_un`]) with a constant `op`, so there is still exactly one definition of each op and
+/// the results are bit-identical to the per-lane form by construction.
+///
+/// This used to be `for k in 0..BATCH { regs[dst][k] = apply_un(op, regs[a][k]) }` inline in
+/// [`run_batch`]. Written like that the compiler could prove nothing: `regs[dst]` might alias
+/// `regs[a]` (and, as far as LLVM can tell, the `Box` pointers themselves), so it reloaded both
+/// column pointers, re-checked both bounds and re-dispatched on `op` through a jump table **for
+/// every lane** — scalar code, ~0.7 ns per lane per instruction.
+#[inline(never)]
+fn un_column(op: UnOp, a: &[f32], out: &mut [f32; BATCH]) {
+    use crate::approx::{cos_library_f32, cos_poly_f32, sin_library_f32, sin_poly_f32};
+    macro_rules! arms {
+        ($($v:ident),*) => {
+            match op {
+                // The two polynomial ufuncs get the two-pass form (see `trig_column`); the pair
+                // `(poly, library)` is exactly what `apply_un` → `approx::{sin,cos}_f32` selects
+                // between per lane.
+                UnOp::Sin => trig_column(a, out, sin_poly_f32, sin_library_f32),
+                UnOp::Cos => trig_column(a, out, cos_poly_f32, cos_library_f32),
+                $(UnOp::$v => map1(a, out, |x| apply_un(UnOp::$v, x)),)*
+            }
+        };
+    }
+    arms!(Neg, Not, Atan, Sign, Round, Floor, Ceil, Exp, Ln, Sqrt)
+}
+
+/// A `sin`/`cos` column in two passes, bit-identical to `approx::{sin,cos}_f32` per lane:
+///
+/// 1. the range-reduced polynomial on **every** lane — straight-line arithmetic, so it vectorizes —
+///    while OR-ing together "is any lane outside the polynomial's domain";
+/// 2. only if one was: overwrite exactly those lanes with the f64 library fallback.
+///
+/// The one-pass form (`if |x| >= TRIG_MAX { library(x) } else { poly(x) }` per lane) cannot
+/// vectorize around the call, and letting the compiler if-convert it is worse: it speculates the
+/// library call onto every lane (see [`crate::approx::cos_library_f32`]). Out-of-range arguments
+/// are the rare case (`sin(1e12·X)`), so pass 2 almost never runs.
+#[inline(always)]
+fn trig_column(
+    a: &[f32],
+    out: &mut [f32; BATCH],
+    poly: impl Fn(f32) -> f32,
+    library: impl Fn(f32) -> f32,
+) {
+    let out_of_range = |x: f32| x.abs() >= crate::approx::TRIG_MAX_F32;
+    let mut any_out = false;
+    for (o, &x) in out.iter_mut().zip(a) {
+        *o = poly(x);
+        any_out |= out_of_range(x);
+    }
+    if any_out {
+        for (o, &x) in out.iter_mut().zip(a) {
+            if out_of_range(x) {
+                *o = library(x);
+            }
+        }
+    }
+}
+
+/// One column through a binary op: `out[k] = apply_bin(op, a[k], b[k])` — [`un_column`]'s shape,
+/// dispatching once per column on `op` (exhaustive: a new `BinOp` fails to compile here until it
+/// is listed).
+#[inline(never)]
+fn bin_column(op: BinOp, a: &[f32], b: &[f32], out: &mut [f32; BATCH]) {
+    macro_rules! arms {
+        ($($v:ident),*) => {
+            match op {
+                $(BinOp::$v => map2(a, b, out, |x, y| apply_bin(BinOp::$v, x, y)),)*
+            }
+        };
+    }
+    arms!(Add, Sub, Mul, Div, Mod, Pow, Eq, Ne, Lt, Gt, Le, Ge, And, Or)
+}
+
+/// One column through a per-lane select: `out[k] = if cond[k] != 0 { a[k] } else { b[k] }`.
+#[inline(never)]
+fn select_column(cond: &[f32], a: &[f32], b: &[f32], out: &mut [f32; BATCH]) {
+    for (((o, &c), &x), &y) in out.iter_mut().zip(cond).zip(a).zip(b) {
+        *o = if c != 0.0f32 { x } else { y };
+    }
+}
+
+#[inline(always)]
+fn map1(a: &[f32], out: &mut [f32; BATCH], f: impl Fn(f32) -> f32) {
+    for (o, &x) in out.iter_mut().zip(a) {
+        *o = f(x);
+    }
+}
+
+#[inline(always)]
+fn map2(a: &[f32], b: &[f32], out: &mut [f32; BATCH], f: impl Fn(f32, f32) -> f32) {
+    for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
+        *o = f(x, y);
+    }
+}
+
+/// [`Inst::Rotation`] for one batch: per lane, fill a `d×d` scratch matrix with iid standard
+/// normals from the lane's [`crate::rng::CellStream`] chain (Box–Muller in f32, strict ops —
+/// matching `wgsl_emit`'s rotation fill: `u1` from the top 24 bits of the first u48, `+0.5` keeping
+/// it off zero so `ln` is safe, `u2` from the second; theta ∈ [0, 2π) stays inside
+/// `approx::TRIG_MAX_F32`), orthonormalize its rows ([`gram_schmidt_rows`]), and copy it into the
+/// lane's contiguous `d²` run of `buf` (lane-major, row-major within a lane).
+#[inline(never)]
+fn fill_rotation(key: crate::rng::Key, stream: u32, d: usize, lane0: u32, buf: &mut [f32]) {
+    const SCALE24: f32 = 1.0 / (1u32 << 24) as f32;
+    let dd = d * d;
+    let mut m = vec![0.0f32; dd];
+    for k in 0..BATCH {
+        let mut draws = crate::rng::CellStream::new(key, stream, lane0.wrapping_add(k as u32));
+        let mut e = 0;
+        while e < dd {
+            let hi0 = (draws.next_u48() >> 24) as u32;
+            let hi1 = (draws.next_u48() >> 24) as u32;
+            let u1 = (hi0 as f32 + 0.5) * SCALE24;
+            let r = (-2.0f32 * crate::approx::ln_f32(u1)).sqrt();
+            let theta = std::f32::consts::TAU * (hi1 as f32 * SCALE24);
+            m[e] = r * crate::approx::cos_f32(theta);
+            if e + 1 < dd {
+                m[e + 1] = r * crate::approx::sin_f32(theta);
+            }
+            e += 2;
+        }
+        gram_schmidt_rows(&mut m, d);
+        buf[k * dd..(k + 1) * dd].copy_from_slice(&m);
+    }
+}
+
+/// Modified Gram–Schmidt over the rows of a row-major `d×d` matrix, in place: subtract each
+/// earlier (already unit) row's projection from row `r`, then normalize it. This is
+/// [`Inst::Rotation`]'s per-lane orthonormalization — `O(d³)` multiply-adds, the hot loop of
+/// `rand::rotation`.
+///
+/// Rows are borrowed as slices (`split_at_mut` + `chunks_exact`) rather than indexed as
+/// `m[r*d + c]`: that tells LLVM the rows don't alias and no index is out of bounds, so the
+/// projection update (`row -= dot * prev`, elementwise) vectorizes and the dot product loses its
+/// per-element bounds checks. The float ops and their order are exactly the indexed loops' — the
+/// rotation is bit-identical to before. (The dot products themselves stay one serial chain of
+/// strict adds; relaxing that is a separate change.)
+#[inline(never)]
+fn gram_schmidt_rows(m: &mut [f32], d: usize) {
+    debug_assert_eq!(m.len(), d * d);
+    for r in 0..d {
+        // Rows `0..r` are finished (read-only); row `r` is the one being orthonormalized.
+        let (done, rest) = m.split_at_mut(r * d);
+        let row = &mut rest[..d];
+        for prev in done.chunks_exact(d) {
+            let mut dot = 0.0f32;
+            for (a, b) in row.iter().zip(prev) {
+                dot += *a * *b;
+            }
+            for (a, b) in row.iter_mut().zip(prev) {
+                *a -= dot * *b;
+            }
+        }
+        let mut normsq = 0.0f32;
+        for a in row.iter() {
+            normsq += *a * *a;
+        }
+        let inv = 1.0 / normsq.sqrt();
+        for a in row.iter_mut() {
+            *a *= inv;
         }
     }
 }
@@ -946,6 +1097,170 @@ fn apply_bin(op: BinOp, a: f32, b: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::dist::{RvGraph, RvId, RvKind, RvNode, Source, Uniform};
+
+    /// The column kernels (`un_column` / `bin_column` / `select_column`) are a *reshaping* of the
+    /// per-lane scalar kernels — dispatch hoisted out of the lane loop so it can vectorize — and
+    /// must agree with them **bit for bit** on every op, including the values a vectorized or
+    /// two-pass loop could plausibly get wrong: NaN, ±inf, ±0, subnormals, arguments on both
+    /// sides of the trig range guard, and negative `ln`/`sqrt` inputs.
+    #[test]
+    fn column_kernels_match_the_scalar_kernels_bit_for_bit() {
+        let edge = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -2.5,
+            3.0,
+            1e-40, // subnormal
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            1023.9,  // just inside the trig polynomial's range
+            1024.0,  // exactly at the guard → library fallback
+            -1024.5, // past it
+            1e12,
+            std::f32::consts::PI,
+        ];
+        // Two columns cycling through the edge values at coprime strides (so every pair meets),
+        // mixed with ordinary pseudo-random draws.
+        let mut z = 0x9E37_79B9u64;
+        let mut rnd = move || {
+            z = z
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((z >> 40) as f32) * (1.0 / (1u32 << 24) as f32) * 40.0 - 20.0
+        };
+        let (mut a, mut b, mut c) = ([0.0f32; BATCH], [0.0f32; BATCH], [0.0f32; BATCH]);
+        for k in 0..BATCH {
+            a[k] = if k % 3 == 0 {
+                rnd()
+            } else {
+                edge[k % edge.len()]
+            };
+            b[k] = if k % 5 == 0 {
+                rnd()
+            } else {
+                edge[(k / edge.len() + k) % edge.len()]
+            };
+            c[k] = edge[(k * 7) % edge.len()]; // select condition: zeros, non-zeros and NaN
+        }
+
+        for op in [
+            UnOp::Neg,
+            UnOp::Not,
+            UnOp::Sin,
+            UnOp::Cos,
+            UnOp::Atan,
+            UnOp::Sign,
+            UnOp::Round,
+            UnOp::Floor,
+            UnOp::Ceil,
+            UnOp::Exp,
+            UnOp::Ln,
+            UnOp::Sqrt,
+        ] {
+            let mut out = [0.0f32; BATCH];
+            un_column(op, &a, &mut out);
+            for k in 0..BATCH {
+                assert_eq!(
+                    out[k].to_bits(),
+                    apply_un(op, a[k]).to_bits(),
+                    "{op:?}({}) at lane {k}",
+                    a[k]
+                );
+            }
+        }
+        for op in [
+            BinOp::Add,
+            BinOp::Sub,
+            BinOp::Mul,
+            BinOp::Div,
+            BinOp::Mod,
+            BinOp::Pow,
+            BinOp::Eq,
+            BinOp::Ne,
+            BinOp::Lt,
+            BinOp::Gt,
+            BinOp::Le,
+            BinOp::Ge,
+            BinOp::And,
+            BinOp::Or,
+        ] {
+            let mut out = [0.0f32; BATCH];
+            bin_column(op, &a, &b, &mut out);
+            for k in 0..BATCH {
+                assert_eq!(
+                    out[k].to_bits(),
+                    apply_bin(op, a[k], b[k]).to_bits(),
+                    "{} {op:?} {} at lane {k}",
+                    a[k],
+                    b[k]
+                );
+            }
+        }
+        let mut out = [0.0f32; BATCH];
+        select_column(&c, &a, &b, &mut out);
+        for k in 0..BATCH {
+            let want = if c[k] != 0.0 { a[k] } else { b[k] };
+            assert_eq!(out[k].to_bits(), want.to_bits(), "select at lane {k}");
+        }
+    }
+
+    /// `dst` may be one of an instruction's own operands (register reuse): the compute-into-spare-
+    /// then-swap in `run_batch` must give the same column as reading the operands first.
+    #[test]
+    fn elementwise_instructions_are_correct_when_dst_aliases_an_operand() {
+        let program = Program {
+            insts: vec![
+                Inst::Bin {
+                    dst: 0,
+                    op: BinOp::Sub,
+                    a: 1,
+                    b: 0,
+                },
+                Inst::Un {
+                    dst: 1,
+                    op: UnOp::Neg,
+                    a: 1,
+                },
+                Inst::Select {
+                    dst: 2,
+                    cond: 2,
+                    a: 0,
+                    b: 1,
+                },
+            ],
+            n_regs: 3,
+            root: 0,
+            gathers: Vec::new(),
+            arrays: Vec::new(),
+        };
+        let col = |f: fn(usize) -> f32| -> Box<[f32]> { (0..BATCH).map(f).collect() };
+        let mut regs = vec![
+            col(|k| k as f32),
+            col(|k| 2.0 * k as f32 + 1.0),
+            col(|k| (k % 2) as f32),
+        ];
+        run_batch(
+            &program,
+            &mut regs,
+            &mut [],
+            crate::rng::Key::from_seed(0),
+            0,
+            &[],
+        );
+        for k in 0..BATCH {
+            let (r0, r1) = (k as f32, 2.0 * k as f32 + 1.0);
+            assert_eq!(regs[0][k], r1 - r0, "r0 = r1 - r0 at lane {k}");
+            assert_eq!(regs[1][k], -r1, "r1 = -r1 at lane {k}");
+            let want = if k % 2 != 0 { r1 - r0 } else { -r1 };
+            assert_eq!(regs[2][k], want, "r2 = select(r2, r0, r1) at lane {k}");
+        }
+    }
 
     #[test]
     fn cse_shares_a_repeated_subexpression() {
