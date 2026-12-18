@@ -838,7 +838,8 @@ pub fn run_batch(
                 // cos → even entry, sin → odd), the same MGS loop order — so the two backends draw
                 // the same rotation to within f32 rounding: transcendental ULPs, FMA, and (since
                 // the orthonormalization went algebraic, see `gram_schmidt_rows`) the summation
-                // order of its dot products. The Gaussian SEED is still strict op-for-op. The
+                // order of its dot products. The Gaussian SEED draws in the fills' arithmetic
+                // (`rng::FillArith`: lenient natively, the strict reference on wasm32). The
                 // interpreter used to run this in f64 scratch (orthonormality ~1e-7 vs f32's ~2e-5),
                 // but the lane type is f32 everywhere else and the extra precision changed no result:
                 // turboquant's b=1 distortion is 0.347221 either way. Keeping it f32 makes rotation
@@ -991,6 +992,8 @@ fn map2(a: &[f32], b: &[f32], out: &mut [f32; BATCH], f: impl Fn(f32, f32) -> f3
 /// lane's contiguous `d²` run of `buf` (lane-major, row-major within a lane).
 #[inline(never)]
 fn fill_rotation(key: crate::rng::Key, stream: u32, d: usize, lane0: u32, buf: &mut [f32]) {
+    type A = crate::rng::FillArith;
+    use crate::approx::Arith;
     const SCALE24: f32 = 1.0 / (1u32 << 24) as f32;
     let dd = d * d;
     let mut m = vec![0.0f32; dd];
@@ -1001,11 +1004,12 @@ fn fill_rotation(key: crate::rng::Key, stream: u32, d: usize, lane0: u32, buf: &
             let hi0 = (draws.next_u48() >> 24) as u32;
             let hi1 = (draws.next_u48() >> 24) as u32;
             let u1 = (hi0 as f32 + 0.5) * SCALE24;
-            let r = (-2.0f32 * crate::approx::ln_f32(u1)).sqrt();
+            let r = A::mul(-2.0, crate::approx::ln_normal_in::<A>(u1)).sqrt();
             let theta = std::f32::consts::TAU * (hi1 as f32 * SCALE24);
-            m[e] = r * crate::approx::cos_f32(theta);
+            let (sin, cos) = crate::approx::sin_cos_in::<A>(theta);
+            m[e] = A::mul(r, cos);
             if e + 1 < dd {
-                m[e + 1] = r * crate::approx::sin_f32(theta);
+                m[e + 1] = A::mul(r, sin);
             }
             e += 2;
         }

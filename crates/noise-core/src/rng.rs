@@ -156,7 +156,7 @@ const SCALE48: f64 = 1.0 / (1u64 << 48) as f64;
 
 /// f32 uniform grid: a 24-bit draw scales to `[0, 1)` with `2^-24` spacing — every value exactly
 /// representable, and `1 - u` (what `ln` is fed) exactly representable too, which is what lets the
-/// f32 Box–Muller drop the old half-ulp offset (see [`normal_pair`]).
+/// f32 Box–Muller drop the old half-ulp offset (see [`normal_pair_in`]).
 const SCALE24: f32 = 1.0 / (1u32 << 24) as f32;
 
 /// Uniform f32 in `[0, 1)` from a 24-bit draw — `bits · 2⁻²⁴`, exact.
@@ -265,22 +265,86 @@ pub fn fill_uniform_int(key: Key, source: u32, lane0: u32, lo: f64, hi: f64, out
     }
 }
 
+use crate::approx::Arith;
+#[cfg(any(test, target_arch = "wasm32"))]
+use crate::approx::Strict;
+
+/// The arithmetic the `normal` and `exponential` fills draw in.
+///
+/// **The reference draw stream is [`Strict`]**: the op-for-op IEEE sequence the WASM and WGSL
+/// emitters transcribe. On `wasm32` the interpreter draws exactly that, so in the browser — the
+/// only place an emitted WASM kernel and the interpreter ever hand a run over to each other
+/// (`wasm_host`'s fallback) — the two stay **bit-identical**.
+///
+/// Native builds draw in [`crate::approx::Lenient`] arithmetic (Rust's algebraic float
+/// operators): the same uniforms through the same series, but the compiler may fuse each
+/// polynomial step into an FMA and turn `/ rate` into a reciprocal multiply — 1.3–1.5× on a
+/// normal- or exponential-bound program. A native draw therefore equals the reference draw to
+/// within a few f32 ULPs (asserted lane by lane in `lenient_fills_track_the_reference_draws`), not
+/// bit for bit: measured on aarch64, 3% of `normal(0,1)` and 5% of `exponential` draws differ in
+/// their last bit, and ~40% of `normal(2,3)` draws (where `mu + sigma·z` fuses). That is 7 orders
+/// of magnitude under the Monte-Carlo error of any estimate, and the same kind of gap the GPU
+/// backend already has (its shader compiler contracts too). wasm has no FMA instruction, so
+/// `Strict` costs it nothing.
+///
+/// What stays strict everywhere: the uniform fills (nothing to relax), the integer-valued draws
+/// (`geometric`, whose `floor` would turn an ULP into a different integer), every lane *operation*
+/// (`log(X)`, `sin(X)` — those must match the emitted kernels), and Cody–Waite range reduction.
+#[cfg(not(target_arch = "wasm32"))]
+pub type FillArith = crate::approx::Lenient;
+#[cfg(target_arch = "wasm32")]
+pub type FillArith = Strict;
+
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn reference_fills() -> bool {
+    REFERENCE_FILLS.get()
+}
+
+/// Run `f` with this thread's fills drawing the strict **reference** stream — what a `wasm32`
+/// build draws — so the bit-parity tests against the emitted kernels keep testing the contract
+/// that holds in the browser, on a native test run.
+#[cfg(test)]
+pub(crate) fn with_reference_fills<R>(f: impl FnOnce() -> R) -> R {
+    let before = REFERENCE_FILLS.replace(true);
+    let out = f();
+    REFERENCE_FILLS.set(before);
+    out
+}
+
 /// `Exp(rate)` via inverse-CDF `-ln(1 - u) / rate`, pair-shared. `1 - u ∈ [2⁻²⁴, 1]` — exact on
 /// the f32 uniform grid, so `ln` is never fed 0. Uses the shared [`crate::approx::ln_f32`] (not
 /// libm) so the wasm lowering — which inlines exactly that polynomial — produces
-/// bit-identical draws (PLAN-PREGPU draw-stream parity).
+/// bit-identical draws (PLAN-PREGPU draw-stream parity) in the reference arithmetic; native
+/// builds draw within a few ULPs of it (see [`FillArith`]).
 ///
 /// The 24-bit grid caps a draw at `ln(2^24) / rate ≈ 16.6 / rate` (it was `33.3 / rate`): the
 /// f32 uniform simply has no smaller positive value to invert. Tail mass beyond it is 6e-8.
 #[inline]
 pub fn fill_exp(key: Key, source: u32, lane0: u32, rate: f64, out: &mut [f32]) {
+    #[cfg(test)]
+    if reference_fills() {
+        return fill_exp_in::<Strict>(key, source, lane0, rate, out);
+    }
+    fill_exp_in::<FillArith>(key, source, lane0, rate, out)
+}
+
+/// [`fill_exp`] in the arithmetic `A`. In lenient arithmetic the `/ rate` becomes a multiply by a
+/// reciprocal hoisted out of the loop and the `ln` series fuses. `1.0 - unit24(b)` is strict in
+/// both: it is exact on the 24-bit grid, and it is what keeps `ln` away from 0.
+#[inline(never)]
+pub fn fill_exp_in<A: Arith>(key: Key, source: u32, lane0: u32, rate: f64, out: &mut [f32]) {
     debug_assert_eq!(
         lane0 & 1,
         0,
         "fills start on even lanes (pair-shared draws)"
     );
     let rate = rate as f32;
-    let one_minus_ln = |b: u32| -crate::approx::ln_f32(1.0 - unit24(b)) / rate;
+    let one_minus_ln = |b: u32| A::div(-crate::approx::ln_normal_in::<A>(1.0 - unit24(b)), rate);
     for (t, pair) in out.chunks_mut(2).enumerate() {
         let lane = lane0.wrapping_add(2 * t as u32);
         let (b0, b1) = pair_bits(key, source, lane);
@@ -329,22 +393,44 @@ pub fn fill_geometric(key: Key, source: u32, lane0: u32, p: f64, out: &mut [f32]
 ///
 /// Pairing is why every fill must start on an EVEN lane: batch (1024) and reducer-chunk (16384)
 /// boundaries all are, so a pair never straddles a range split — asserted in the fills.
-#[inline]
-pub fn normal_pair(key: Key, lane: u32, source: u32) -> (f32, f32) {
+///
+/// Generic over the arithmetic `A` (see [`FillArith`]): same hash, same uniforms, same pairing;
+/// the `ln` and trig series and the final products are `A`'s to round. The uniforms and the angle
+/// `TAU·u2` are strict in both, so every arithmetic reduces the same angle to the same quadrant.
+#[inline(always)]
+pub fn normal_pair_in<A: Arith>(key: Key, lane: u32, source: u32) -> (f32, f32) {
     use std::f32::consts::TAU;
     let (b1, b2) = pair_bits(key, source, lane);
-    let r = (-2.0 * crate::approx::ln_f32(1.0 - unit24(b1))).sqrt();
+    let r = A::mul(-2.0, crate::approx::ln_normal_in::<A>(1.0 - unit24(b1))).sqrt();
     let theta = TAU * unit24(b2);
-    (
-        r * crate::approx::cos_f32(theta),
-        r * crate::approx::sin_f32(theta),
-    )
+    let (sin, cos) = crate::approx::sin_cos_in::<A>(theta);
+    (A::mul(r, cos), A::mul(r, sin))
 }
 
-/// `N(mu, sigma^2)` via Box–Muller over lane pairs (see [`normal_pair`]): ONE hash, one `ln`, one
+/// `N(mu, sigma^2)` via Box–Muller over lane pairs (see [`normal_pair_in`]): ONE hash, one `ln`, one
 /// two-branch trig evaluation per TWO lanes.
 #[inline]
 pub fn fill_normal(key: Key, source: u32, lane0: u32, mu: f64, sigma: f64, out: &mut [f32]) {
+    #[cfg(test)]
+    if reference_fills() {
+        return fill_normal_in::<Strict>(key, source, lane0, mu, sigma, out);
+    }
+    fill_normal_in::<FillArith>(key, source, lane0, mu, sigma, out)
+}
+
+/// [`fill_normal`] in the arithmetic `A`. `#[inline(never)]`: one machine-code copy per
+/// arithmetic, so a lane's draw is the same bits whichever batch, thread or caller asks for it —
+/// the std docs allow algebraic results to differ between inlined copies of the same source, and
+/// the engine's "bit-identical across thread counts" guarantee needs them not to.
+#[inline(never)]
+pub fn fill_normal_in<A: Arith>(
+    key: Key,
+    source: u32,
+    lane0: u32,
+    mu: f64,
+    sigma: f64,
+    out: &mut [f32],
+) {
     debug_assert_eq!(
         lane0 & 1,
         0,
@@ -353,10 +439,10 @@ pub fn fill_normal(key: Key, source: u32, lane0: u32, mu: f64, sigma: f64, out: 
     let (mu, sigma) = (mu as f32, sigma as f32);
     for (t, pair) in out.chunks_mut(2).enumerate() {
         let lane = lane0.wrapping_add(2 * t as u32);
-        let (z0, z1) = normal_pair(key, lane, source);
-        pair[0] = mu + sigma * z0;
+        let (z0, z1) = normal_pair_in::<A>(key, lane, source);
+        pair[0] = A::add(mu, A::mul(sigma, z0));
         if let Some(x) = pair.get_mut(1) {
-            *x = mu + sigma * z1;
+            *x = A::add(mu, A::mul(sigma, z1));
         }
     }
 }
@@ -449,6 +535,60 @@ mod tests {
     /// pair, pinned to exact bit patterns. This is what the wasm emitter and the
     /// WGSL emitter must reproduce bit for bit — the pair split (even → low 24, odd → high 24) as
     /// much as the arithmetic.
+    /// The contract of the lenient (native) fills: lane for lane they are the reference draw to
+    /// within a few f32 ULPs. `with_reference_fills` reaches the strict path the same way the
+    /// parity tests do, so this also checks the switch itself.
+    #[test]
+    fn lenient_fills_track_the_reference_draws() {
+        use crate::approx::Lenient;
+        const N: usize = 1 << 16;
+        let key = Key::from_seed(0x5eed);
+        let (mut reference, mut lenient) = (vec![0.0f32; N], vec![0.0f32; N]);
+        let mut differing = 0usize;
+        // `scale` is the draw's natural magnitude (`|mu| + sigma`, or `1/rate`): `mu + sigma·z`
+        // can cancel, so the error is a few ULPs *of that scale*, not of the (smaller) result.
+        let mut check = |what: &str, reference: &[f32], lenient: &[f32], scale: f32| {
+            for (lane, (&r, &l)) in reference.iter().zip(lenient).enumerate() {
+                let tol = 4.0 * f32::EPSILON * r.abs().max(scale);
+                assert!(
+                    (r - l).abs() <= tol,
+                    "{what}: lane {lane}: reference {r} vs lenient {l} (tolerance {tol:e})"
+                );
+                differing += usize::from(r.to_bits() != l.to_bits());
+            }
+        };
+        fill_normal_in::<Strict>(key, 3, 0, 0.0, 1.0, &mut reference);
+        fill_normal_in::<Lenient>(key, 3, 0, 0.0, 1.0, &mut lenient);
+        check("normal(0,1)", &reference, &lenient, 1.0);
+        fill_normal_in::<Strict>(key, 4, 0, 2.0, 3.0, &mut reference);
+        fill_normal_in::<Lenient>(key, 4, 0, 2.0, 3.0, &mut lenient);
+        check("normal(2,3)", &reference, &lenient, 5.0);
+        fill_exp_in::<Strict>(key, 5, 0, 2.0, &mut reference);
+        fill_exp_in::<Lenient>(key, 5, 0, 2.0, &mut lenient);
+        check("exponential(2)", &reference, &lenient, 0.5);
+        // Not a requirement, a canary: on a target with FMA the two arithmetics really differ, so
+        // if this ever reads 0 there the lenient path has silently stopped being lenient.
+        eprintln!(
+            "lenient vs reference: {differing} of {} lanes differ in bits",
+            3 * N
+        );
+
+        // The public fills are the lenient ones natively, and the reference ones under the switch.
+        let mut public = vec![0.0f32; N];
+        fill_normal(key, 3, 0, 0.0, 1.0, &mut public);
+        fill_normal_in::<FillArith>(key, 3, 0, 0.0, 1.0, &mut lenient);
+        assert!(public
+            .iter()
+            .zip(&lenient)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        with_reference_fills(|| fill_normal(key, 3, 0, 0.0, 1.0, &mut public));
+        fill_normal_in::<Strict>(key, 3, 0, 0.0, 1.0, &mut reference);
+        assert!(public
+            .iter()
+            .zip(&reference)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
     #[test]
     fn f32_lane_known_answer() {
         let key = Key::from_seed(0);
@@ -462,7 +602,8 @@ mod tests {
         let mut col = [0.0f32; 4];
         fill_uniform(key, 0, 0, 0.0, 1.0, &mut col);
         assert_eq!(col.map(f32::to_bits), KAT_UNIF_F32);
-        fill_normal(key, 2, 0, 0.0, 1.0, &mut col);
+        // The known answer is the REFERENCE stream (strict arithmetic; see `FillArith`).
+        fill_normal_in::<Strict>(key, 2, 0, 0.0, 1.0, &mut col);
         assert_eq!(col.map(f32::to_bits), KAT_NORM_F32);
     }
 
@@ -659,7 +800,13 @@ mod tests {
             fill_uniform_int(key, 1, 0, 1.0, 6.0, c)
         });
         time("fill_normal", &mut |c| fill_normal(key, 2, 0, 0.0, 1.0, c));
+        time("fill_normal (reference)", &mut |c| {
+            fill_normal_in::<Strict>(key, 2, 0, 0.0, 1.0, c)
+        });
         time("fill_exp", &mut |c| fill_exp(key, 3, 0, 1.0, c));
+        time("fill_exp (reference)", &mut |c| {
+            fill_exp_in::<Strict>(key, 3, 0, 1.0, c)
+        });
         // Rotation-style consumption: d²=256 f32 normals per lane from one CellStream (the exact
         // Box–Muller fill `Inst::Rotation` runs — two u48 draws per pair, 24-bit uniforms).
         let d2 = 256;

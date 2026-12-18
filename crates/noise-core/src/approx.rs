@@ -223,7 +223,69 @@ pub(crate) const LN_SUBNORMAL_SCALE_F32: f32 = (1u32 << 25) as f32;
 pub(crate) const LN_SUBNORMAL_CORR_F32: f32 = 25.0 * std::f32::consts::LN_2;
 
 fn horner_f32(z: f32, c: &[f32]) -> f32 {
-    c.iter().rev().fold(0.0, |acc, &ci| acc * z + ci)
+    horner_in::<Strict>(z, c)
+}
+
+/// The four f32 operations a polynomial kernel is written in, so ONE source serves two
+/// arithmetics: [`Strict`] (IEEE — the op-for-op sequence both emitters transcribe, and what every
+/// lane *operation* `log`/`sin`/`cos` uses) and [`Lenient`] (Rust's algebraic operators: the
+/// compiler may fuse a multiply into an add, reorder, and turn a division into a reciprocal
+/// multiply). Only the native RNG fills instantiate `Lenient` — see `rng::FillArith`.
+pub trait Arith {
+    fn add(a: f32, b: f32) -> f32;
+    fn sub(a: f32, b: f32) -> f32;
+    fn mul(a: f32, b: f32) -> f32;
+    fn div(a: f32, b: f32) -> f32;
+}
+
+/// IEEE arithmetic, exactly as written.
+pub struct Strict;
+/// Algebraic arithmetic (`f32::algebraic_*`): same real-number value, unspecified rounding.
+pub struct Lenient;
+
+impl Arith for Strict {
+    #[inline(always)]
+    fn add(a: f32, b: f32) -> f32 {
+        a + b
+    }
+    #[inline(always)]
+    fn sub(a: f32, b: f32) -> f32 {
+        a - b
+    }
+    #[inline(always)]
+    fn mul(a: f32, b: f32) -> f32 {
+        a * b
+    }
+    #[inline(always)]
+    fn div(a: f32, b: f32) -> f32 {
+        a / b
+    }
+}
+
+impl Arith for Lenient {
+    #[inline(always)]
+    fn add(a: f32, b: f32) -> f32 {
+        a.algebraic_add(b)
+    }
+    #[inline(always)]
+    fn sub(a: f32, b: f32) -> f32 {
+        a.algebraic_sub(b)
+    }
+    #[inline(always)]
+    fn mul(a: f32, b: f32) -> f32 {
+        a.algebraic_mul(b)
+    }
+    #[inline(always)]
+    fn div(a: f32, b: f32) -> f32 {
+        a.algebraic_div(b)
+    }
+}
+
+#[inline(always)]
+fn horner_in<A: Arith>(z: f32, c: &[f32]) -> f32 {
+    c.iter()
+        .rev()
+        .fold(0.0, |acc, &ci| A::add(A::mul(acc, z), ci))
 }
 
 /// `ln(x)` for `x > 0`, f32 — [`ln`]'s algorithm on f32 fields (8-bit exponent, 23-bit mantissa).
@@ -243,6 +305,14 @@ pub fn ln_f32(x: f32) -> f32 {
 /// exponent field, which a subnormal leaves at zero).
 #[inline]
 fn ln_normal_f32(x: f32) -> f32 {
+    ln_normal_in::<Strict>(x)
+}
+
+/// `ln` of a positive **normal** f32 in the arithmetic `A` (with `A = Strict`: [`ln_f32`] minus
+/// its subnormal guard). The exponent/mantissa split is bit manipulation and `m0 * 0.5` is exact,
+/// so only the series itself is `A`'s to round.
+#[inline(always)]
+pub fn ln_normal_in<A: Arith>(x: f32) -> f32 {
     use std::f32::consts::{LN_2, SQRT_2};
     let bits = x.to_bits();
     let e0 = ((bits >> 23) & 0xff) as i32 - 127;
@@ -251,9 +321,27 @@ fn ln_normal_f32(x: f32) -> f32 {
     let big = m0 > SQRT_2;
     let m = if big { m0 * 0.5 } else { m0 };
     let e = if big { e0 + 1 } else { e0 };
-    let f = (m - 1.0) / (m + 1.0);
-    let f2 = f * f;
-    2.0 * f * horner_f32(f2, &LN_COEFFS_F32) + (e as f32) * LN_2
+    let f = A::div(A::sub(m, 1.0), A::add(m, 1.0));
+    let f2 = A::mul(f, f);
+    A::add(
+        A::mul(A::mul(2.0, f), horner_in::<A>(f2, &LN_COEFFS_F32)),
+        A::mul(e as f32, LN_2),
+    )
+}
+
+/// `(sin x, cos x)` for `|x| <` [`TRIG_MAX_F32`] with the polynomial kernels in the arithmetic
+/// `A` — Box–Muller's angle. With `A = Strict` this is `(sin_poly_f32(x), cos_poly_f32(x))` bit
+/// for bit. The Cody–Waite reduction is **strict in every arithmetic**, on purpose: its two-step
+/// `(x − k·hi) − k·lo` is a compensated subtraction, exactly the kind of algorithm reassociation
+/// "simplifies" into `x − k·(hi + lo)` and so destroys.
+#[inline(always)]
+pub fn sin_cos_in<A: Arith>(x: f32) -> (f32, f32) {
+    let (r, k) = reduce_f32(x);
+    let (s, c) = (sin_kernel_in::<A>(r), cos_kernel_in::<A>(r));
+    (
+        quadrant_f32(k & 3, s, c, false),
+        quadrant_f32(k & 3, s, c, true),
+    )
 }
 
 /// Full-domain f32 `ln` — the guards both emitters lower, so `log(RV)` is bit-identical
@@ -279,13 +367,26 @@ fn reduce_f32(x: f32) -> (f32, i32) {
 }
 
 fn sin_kernel_f32(r: f32) -> f32 {
-    let z = r * r;
-    r + r * z * horner_f32(z, &SIN_COEFFS_F32)
+    sin_kernel_in::<Strict>(r)
 }
 
 fn cos_kernel_f32(r: f32) -> f32 {
-    let z = r * r;
-    1.0 - 0.5 * z + z * z * horner_f32(z, &COS_COEFFS_F32)
+    cos_kernel_in::<Strict>(r)
+}
+
+#[inline(always)]
+fn sin_kernel_in<A: Arith>(r: f32) -> f32 {
+    let z = A::mul(r, r);
+    A::add(r, A::mul(A::mul(r, z), horner_in::<A>(z, &SIN_COEFFS_F32)))
+}
+
+#[inline(always)]
+fn cos_kernel_in<A: Arith>(r: f32) -> f32 {
+    let z = A::mul(r, r);
+    A::add(
+        A::sub(1.0, A::mul(0.5, z)),
+        A::mul(A::mul(z, z), horner_in::<A>(z, &COS_COEFFS_F32)),
+    )
 }
 
 /// Select the reduced-argument kernel and sign for quadrant `kq = k mod 4` — the f32 twin of
