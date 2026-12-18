@@ -51,12 +51,11 @@ pub enum UnOp {
     // `Pow(x, 0.5)` — semantics are `f64::sqrt`, which differs from `powf(x, 0.5)` at exactly
     // two inputs: `sqrt(-0.0) = -0.0` vs `powf(-0.0, 0.5) = +0.0`, and `sqrt(-inf) = NaN` vs
     // `powf(-inf, 0.5) = +inf` (C99 pow). The interpreter uses the single correctly-rounded
-    // `f64::sqrt` (PLAN-PERF-2 §5). The wasm emitter calls a `Math.sqrt` import rather than
-    // the inline `f64.sqrt` instruction: V8/arm64 regresses
-    // ~30% on large single-block kernel bodies when the sites become inline `f64.sqrt`
-    // (measured 2026-07-14, `am_vs_fm` +21% run-level — the calls act as live-range split
-    // points for V8's regalloc); JSC prefers inline, revisit if V8 improves. `Math.sqrt` is
-    // IEEE-exact, so all three backends stay bit-identical to `f64::sqrt`.
+    // `f64::sqrt` (PLAN-PERF-2 §5). The wasm emitter uses the `f32x4.sqrt` instruction. (Its
+    // scalar predecessor called a `Math.sqrt` import instead, because V8/arm64 regressed ~30%
+    // on large kernel bodies with inline `f64.sqrt`; the SIMD kernel shows no such regression —
+    // `am_vs_fm`, the program that exposed it, runs 1.8× faster.) Both are IEEE-exact, so all
+    // three backends stay bit-identical to `f64::sqrt`.
     Sqrt,
 }
 

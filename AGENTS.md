@@ -162,7 +162,7 @@ public surface is the `Engine`/`run` facade plus `error`/`value`/`eval`/`input`/
 | `approx.rs` | pub(crate) | Inlinable polynomial approximations of `ln`/`sin`/`cos` — the single reference spec the emitters transcribe op-for-op (`TRIG_MAX` range guard, finding C3). |
 | `gpu.rs` | pub(crate), `feature = "gpu"` | Native WebGPU backend driver seam (native only): hooks a level up in `reduce::run_reduction`, dispatching whole lane ranges to the GPU with a chunk-ordered, deterministic fold. A cost gate (`MAX_WGSL_INSTRS`) declines any cone it can't lower or any forcing that wouldn't pay for itself, falling back to the interpreter. |
 | `wgsl_emit.rs` | pub(crate), `feature = "gpu"` | The WGSL emitter gpu.rs drives: emits the fused kernel as a WGSL compute shader (emulated `squares64` since WGSL has no `u64`), rolling captured `Scan`s into a real WGSL loop rather than unrolling. |
-| `wasm_emit.rs` | pub(crate) | WASM-emitter backend — the browser code generator. Emits the fused kernel in `f64.*`/`i64.*` with inlined polynomials; imports `atan`/`round`/`sin`/`cos`/`exp`/`pow` from module `"m"` only for the rare large-argument/edge paths. |
+| `wasm_emit.rs` | pub(crate) | WASM-emitter backend — the browser code generator. Emits the fused kernel as **WebAssembly SIMD** (`f32x4` lanes, four per vector; the squares64 hash stays scalar `i64`) with inlined polynomials; imports `atan`/`round`/`sin`/`cos`/`exp`/`pow` from module `"m"` only for the rare large-argument/edge paths. There is no scalar kernel: a host without SIMD refuses the module and `wasm_host` runs the interpreter. |
 | `wasm_host.rs` | pub(crate), `wasm32` | Browser host seam that `instantiate`s and drives an emitted module (content-addressed LRU cache, interpreter fallback). |
 | `flint.rs` | pub(crate) | The output boundary: an introspection `Summary` → `flint-chart` specs (`to_flint`/`Plot`) a host renders; re-exported from `lib.rs`. |
 | `conformance.rs` | test-only | Shared cross-backend conformance corpus (`CONST_CASES` exact, `RNG_CASES` tolerance) consumed by the `wasm_emit` and GPU test modules (finding C2). |
@@ -333,7 +333,11 @@ and the native WebGPU/WGSL backend — plus the cost model that gates codegen. W
    cone and the interpreter runs it — never emit a wrong kernel. Transcendentals reuse the shared
    `approx.rs` polynomials (WGSL has no `u64`, so integer RNG bits are emulated).
 4. **WASM emitter** (`wasm_emit.rs`: `emit_unary`/`emit_binary`/`emit_node`): emit the same kernel in
-   `f64.*`/`i64.*`. If it needs a host import, add it to the import-index constants
+   `f32x4.*` — every node value is four lanes in a `v128`, and the op must be spelled lane-for-lane
+   the way the interpreter computes it (the tests compare whole columns bit for bit). A comparison
+   yields a mask (`mask_to_bool` turns it into `1.0`/`0.0`), a conditional is a `v128.bitselect`,
+   and anything with no vector form runs one lane at a time and is packed back (`pack_lane`). If it
+   needs a host import (one call per lane), add it to the import-index constants
    (`ATAN`/`ROUND`/…/`N_IMPORTS`), the `imports.import("m", …)` block, **the `wasm_host.rs` JS
    `_imports` object** (browser side), **and the `wasmi` test linker** in `wasm_emit`'s tests.
 5. **Shared reference for transcendentals** (`approx.rs`): if it's a transcendental, put the

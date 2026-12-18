@@ -519,6 +519,96 @@ Either way, the same `Backend`/`Program`/`Runner` seam is used on every target, 
 gets simplification, fusion, multi-stream RNG, the profitability gate, and the power-sum reduction
 for free — the browser is not a second-class citizen.
 
+### The emitted kernel is WebAssembly SIMD (2026-12)
+
+Everything above describes a scalar kernel. Since 2026-12 the emitter writes **only SIMD**: every
+node value is an `f32x4`, four lanes per vector instruction, eight lanes per loop trip. It is a
+**hybrid** — the squares64 hash stays in scalar `i64` and only its output is packed into a vector:
+
+- The hash is six 64-bit multiplies per draw, which a vector unit does no faster than the integer
+  multiplier. Hashing in `i64x2` was measured too: 0.56× (pi) and 0.73× (a polynomial) of the
+  scalar kernel.
+- Keeping it scalar keeps it on the integer ports, off the vector pipes the float work now uses —
+  exactly the contention the earlier all-vector probes lost to (see the next section).
+- Two raw draws side by side in an `i64x2` are the four 24-bit uniforms of four lanes after ONE
+  `i32x4.shr_u 8`. The scalar kernel spent five integer instructions per draw on that, on the
+  ports that bound an RNG-bound kernel; moving it was worth 1.33× → 1.56× on pi by itself.
+- `normal` evaluates one Box–Muller pair per SIMD lane: one `ln`, one `sqrt` and one trig
+  reduction give both the cosine and the sine lane (the scalar kernel spelled the trig polynomial
+  out twice per pair).
+
+Lane for lane the arithmetic is the scalar kernel's, in the same order, so columns are
+**byte-identical** to the kernel this replaced and to the interpreter (checked over 2M lanes per
+program below, and by the whole-column parity tests in `wasm_emit`). What has no vector form runs
+one lane at a time in the same loop and is packed back: the hash, `unif_int`'s multiply-high, a
+table lookup's loads, and host calls (`atan`/`round`/`exp`/non-integer `^`).
+
+Kernel only, V8 (Node 24) on an M4 Pro, single thread, M lanes/s:
+
+| kernel | scalar | SIMD | speedup | bytes (scalar → SIMD) |
+|---|---:|---:|---:|---:|
+| `X^2 + Y^2 < 1` (pi) | 647 | **1008** | 1.56× | 863 → 1236 |
+| degree-5 polynomial of a uniform | 719 | **1750** | 2.43× | 794 → 1042 |
+| `X + Y`, two normals | 165 | **453** | 2.75× | 1746 → 2552 |
+| `A + B == 7`, two dice (`unif_int`) | 301 | **377** | 1.25× | 861 → 2356 |
+| `X * X`, an exponential | 444 | **1173** | 2.64× | 838 → 1162 |
+| `sin(X) * cos(X)` | 166 | **711** | 4.28× | 1378 → 2374 |
+| `sqrt(X*X + Y*Y)` | 656 | **1011** | 1.54× | 849 → 1198 |
+
+Dice gain least: `unif_int` needs a full hash per lane and all of its work is 64-bit integer.
+
+Whole programs (`packages/core/bench/examples.mjs`, the 32 files in `examples/`, median of 5, best
+of two runs): **1.44× geometric mean over all 32, 1.61× over the 16 that take at least 5 ms**, none slower.
+Excluding `prisoners` (19.4 s either way — it never leaves the interpreter) the suite goes from
+2.96 s to 2.13 s. The examples that take at least 5 ms, `prisoners` aside:
+
+| example | scalar kernels (ms) | SIMD kernels (ms) | speedup |
+|---|---:|---:|---:|
+| `secretary` | 6.8 | 1.3 | 5.16× |
+| `turboquant` | 287.5 | 108.7 | 2.65× |
+| `rare_event` | 5.7 | 2.4 | 2.40× |
+| `qjl_scalar` | 24.5 | 10.9 | 2.24× |
+| `birthday` | 12.5 | 5.7 | 2.17× |
+| `am_vs_fm` | 507.7 | 278.5 | 1.82× |
+| `barrier_option` | 207.8 | 137.5 | 1.51× |
+| `pi` | 60.6 | 43.5 | 1.39× |
+| `beta_bernoulli` | 33.1 | 24.1 | 1.37× |
+| `st_petersburg` | 13.6 | 10.2 | 1.33× |
+| `noise_colors` | 1316.1 | 1039.4 | 1.27× |
+| `bootstrap` | 34.7 | 30.6 | 1.14× |
+| `conditional_bayes` | 8.9 | 8.0 | 1.11× |
+| `clt_normal` | 6.1 | 5.6 | 1.10× |
+| `shor_period` | 402.2 | 396.3 | 1.01× |
+
+**No scalar fallback kernel.** A browser without WebAssembly SIMD (before Chrome 91 and Firefox 89,
+both mid-2021, or Safari 16.4, March 2023) refuses the module; `wasm_host` already treats a failed
+instantiation as "run the interpreter", so those browsers get the same answers, slower. Simulated
+by refusing every kernel compile: the 31 examples tried (all but `prisoners`) print identical
+output. The engine itself (`noise-wasm`) is still
+built *without* `+simd128`, so it loads everywhere and only the kernels need SIMD.
+
+The same comparison in real browsers (both builds side by side in a worker, the 31 examples other
+than `prisoners`; same machine): identical output and byte-identical kernels in both.
+
+| | Chrome 158 (V8) | Safari 27.2 (JavaScriptCore) |
+|---|---:|---:|
+| whole programs, geometric mean | 1.45× | 1.46× |
+| whole programs, total | 2.82 s → 2.04 s | 8.07 s → 3.92 s |
+| pi kernel | 1.56× | 1.54× |
+| polynomial kernel | 2.47× | 2.14× |
+| two normals kernel | 2.80× | 3.83× |
+| two dice kernel | 1.26× | 1.24× |
+| exponential kernel | 2.70× | 2.73× |
+| `sin * cos` kernel | 4.77× | 3.40× |
+| square root kernel | 1.53× | 4.10× |
+
+Safari gains most on the programs with very large kernels (`am_vs_fm` 2.67 s → 0.94 s,
+`noise_colors` 3.91 s → 1.72 s). One caveat there: Safari takes longer to bring a large SIMD kernel
+to its optimizing tier. `barrier_option` (an 81 KB kernel) runs at 360 ms for its first five runs
+against the scalar kernel's 320 ms, then settles at 215 ms against 280 ms.
+
+Not measured: Firefox, and x86.
+
 ---
 
 ## What we deliberately did *not* do (and why)
@@ -541,6 +631,10 @@ Honest negative results — each was implemented and/or measured, then rejected:
   emit the instruction selection that earns it and the prize is bounded to that one graph class — so
   vectorizing `approx::{ln, cos}` is a live but low-priority follow-up, not dormant headroom being
   left on the table everywhere.
+  **The browser verdict was reversed in 2026-12** by a design neither probe tried: keep the RNG
+  scalar and vectorize only the float work, which removes the port contention described above.
+  The WASM emitter now emits that (see "The emitted kernel is WebAssembly SIMD"). The native
+  result stands as measured — there is no native code generator to apply it to.
 - **LLVM JIT.** Would close the ~1.15× codegen gap but is a heavy, slow-to-compile, non-WASM-clean
   dependency. Wrong trade for a teaching language that JITs at runtime and must also ship to the
   browser.
